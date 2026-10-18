@@ -1,0 +1,191 @@
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+
+import { initGitRepo, makeTempDir, run, withFakePi } from "./helpers.mjs";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SCRIPT = path.join(ROOT, "plugins", "pi", "scripts", "pi-companion.mjs");
+
+const okScript = (id = "s1", text = "ok") => [
+  { type: "session", id },
+  { type: "message_end", message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } },
+  { type: "agent_settled", aborted: false }
+];
+
+async function waitFor(predicate, { timeoutMs = 10000, intervalMs = 50 } = {}) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const value = await predicate();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  throw new Error("Timed out waiting for condition.");
+}
+
+function setup() {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  const dataDir = makeTempDir();
+  const argvFile = path.join(makeTempDir(), "argv.json");
+  return { repo, argvFile, base: { CLAUDE_PLUGIN_DATA: dataDir, PI_COMPANION_SESSION_ID: "claude-1", FAKE_PI_ARGV_FILE: argvFile } };
+}
+
+function companion(args, { cwd, env }) {
+  return run(process.execPath, [SCRIPT, ...args], { cwd, env });
+}
+
+const readArgv = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+
+test("task --write uses default tools", async () => {
+  const { repo, argvFile, base } = setup();
+  await withFakePi({ ...base, FAKE_PI_SCRIPT: JSON.stringify(okScript()) }, (env) => {
+    const result = companion(["task", "--write", "fix it", "--json"], { cwd: repo, env });
+    assert.equal(result.status, 0, result.stderr);
+    const out = JSON.parse(result.stdout);
+    const argv = readArgv(argvFile);
+    assert.ok(argv.includes("--session-id"));
+    assert.ok(!argv.includes("--tools"));
+    assert.equal(argv.at(-1), "fix it");
+    assert.equal(out.status, "completed");
+  });
+});
+
+test("task without --write is read-only", async () => {
+  const { repo, argvFile, base } = setup();
+  await withFakePi({ ...base, FAKE_PI_SCRIPT: JSON.stringify(okScript()) }, (env) => {
+    const result = companion(["task", "look", "--json"], { cwd: repo, env });
+    assert.equal(result.status, 0, result.stderr);
+    const argv = readArgv(argvFile);
+    assert.equal(argv[argv.indexOf("--tools") + 1], "read,grep,find,ls");
+  });
+});
+
+test("--resume-last reuses the Pi session", async () => {
+  const { repo, argvFile, base } = setup();
+  await withFakePi({ ...base, FAKE_PI_SCRIPT: JSON.stringify(okScript("p1")) }, (env) => {
+    const first = companion(["task", "--write", "a", "--json"], { cwd: repo, env });
+    assert.equal(first.status, 0, first.stderr);
+    const second = companion(["task", "--resume-last", "b", "--json"], { cwd: repo, env });
+    assert.equal(second.status, 0, second.stderr);
+    const argv = readArgv(argvFile);
+    assert.equal(argv[argv.indexOf("--session-id") + 1], "p1");
+  });
+});
+
+test("--resume-last is scoped to the Claude session", async () => {
+  const { repo, argvFile, base } = setup();
+  await withFakePi({ ...base, FAKE_PI_SCRIPT: JSON.stringify(okScript("p1")) }, (env) => {
+    const first = companion(["task", "--write", "a", "--json"], { cwd: repo, env });
+    assert.equal(first.status, 0, first.stderr);
+    fs.rmSync(argvFile, { force: true });
+    const second = companion(["task", "--resume-last", "b", "--json"], {
+      cwd: repo,
+      env: { ...env, PI_COMPANION_SESSION_ID: "claude-2" }
+    });
+    if (second.status === 0) {
+      const argv = readArgv(argvFile);
+      assert.notEqual(argv[argv.indexOf("--session-id") + 1], "p1");
+    } else {
+      assert.notEqual(second.status, 0);
+    }
+  });
+});
+
+test("review parses findings", async () => {
+  const { repo, argvFile, base } = setup();
+  fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+  run("git", ["add", "a.txt"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+  const text = '```json\n{"verdict":"approve","findings":[]}\n```';
+  await withFakePi({ ...base, FAKE_PI_SCRIPT: JSON.stringify(okScript("r1", text)) }, (env) => {
+    const result = companion(["review", "--json"], { cwd: repo, env });
+    assert.equal(result.status, 0, result.stderr);
+    const out = JSON.parse(result.stdout);
+    assert.deepEqual(out.result.findings, []);
+    const argv = readArgv(argvFile);
+    assert.equal(argv[argv.indexOf("--tools") + 1], "read,grep,find,ls");
+  });
+});
+
+test("setup reports missing pi", () => {
+  const { repo, base } = setup();
+  const result = companion(["setup", "--json"], { cwd: repo, env: { ...process.env, ...base, PATH: makeTempDir() } });
+  assert.equal(result.status, 0, result.stderr);
+  const out = JSON.parse(result.stdout);
+  assert.equal(out.pi.available, false);
+});
+
+test("setup stores defaults", async () => {
+  const { repo, argvFile, base } = setup();
+  await withFakePi({ ...base, FAKE_PI_SCRIPT: JSON.stringify(okScript()) }, (env) => {
+    const configured = companion(["setup", "--provider", "zai", "--model", "glm-5", "--json"], { cwd: repo, env });
+    assert.equal(configured.status, 0, configured.stderr);
+    const result = companion(["task", "x", "--json"], { cwd: repo, env });
+    assert.equal(result.status, 0, result.stderr);
+    const argv = readArgv(argvFile);
+    const i = argv.indexOf("--provider");
+    assert.deepEqual(argv.slice(i, i + 4), ["--provider", "zai", "--model", "glm-5"]);
+  });
+});
+
+test("background task completes", async () => {
+  const { repo, base } = setup();
+  await withFakePi({ ...base, FAKE_PI_SCRIPT: JSON.stringify(okScript()) }, (env) => {
+    const launched = companion(["task", "--background", "--write", "x", "--json"], { cwd: repo, env });
+    assert.equal(launched.status, 0, launched.stderr);
+    const { jobId } = JSON.parse(launched.stdout);
+    const status = companion(["status", jobId, "--wait", "--timeout-ms", "20000", "--poll-interval-ms", "100", "--json"], { cwd: repo, env });
+    assert.equal(status.status, 0, status.stderr);
+    assert.equal(JSON.parse(status.stdout).job.status, "completed");
+  });
+});
+
+test("cancel terminates", async () => {
+  const { repo, base } = setup();
+  const pidFile = path.join(makeTempDir(), "pid");
+  await withFakePi({ ...base, FAKE_PI_SCRIPT: "[]", FAKE_PI_SLEEP: "30000", FAKE_PI_PID_FILE: pidFile }, async (env) => {
+    const launched = companion(["task", "--background", "x", "--json"], { cwd: repo, env });
+    assert.equal(launched.status, 0, launched.stderr);
+    const { jobId } = JSON.parse(launched.stdout);
+    const pid = Number(await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8")));
+    const cancelled = companion(["cancel", jobId, "--json"], { cwd: repo, env });
+    assert.equal(cancelled.status, 0, cancelled.stderr);
+    assert.equal(JSON.parse(cancelled.stdout).status, "cancelled");
+    const isAlive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    await waitFor(() => !isAlive());
+    assert.throws(() => process.kill(pid, 0));
+    const status = companion(["status", jobId, "--json"], { cwd: repo, env });
+    assert.equal(JSON.parse(status.stdout).job.status, "cancelled");
+  });
+});
+
+test("--effort none maps to --thinking off and unknown efforts are rejected", async () => {
+  const { repo, argvFile, base } = setup();
+  await withFakePi({ ...base, FAKE_PI_SCRIPT: JSON.stringify(okScript()) }, (env) => {
+    const result = companion(["task", "--effort", "none", "x", "--json"], { cwd: repo, env });
+    assert.equal(result.status, 0, result.stderr);
+    const argv = readArgv(argvFile);
+    assert.equal(argv[argv.indexOf("--thinking") + 1], "off");
+    const bad = companion(["task", "--effort", "turbo", "x", "--json"], { cwd: repo, env });
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /Unsupported reasoning effort "turbo"/);
+  });
+});
+
+test("review returns raw text when structured output cannot be parsed", async () => {
+  const { repo, base } = setup();
+  fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+  run("git", ["add", "a.txt"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+  await withFakePi({ ...base, FAKE_PI_SCRIPT: JSON.stringify(okScript("r1", "looks fine to me")) }, (env) => {
+    const result = companion(["review"], { cwd: repo, env });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Could not parse structured output/);
+    assert.match(result.stdout, /looks fine to me/);
+  });
+});
