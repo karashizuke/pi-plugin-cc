@@ -1,0 +1,89 @@
+import { spawn } from "node:child_process";
+import { binaryAvailable, runCommand } from "./process.mjs";
+
+const READ_ONLY_TOOLS = "read,grep,find,ls";
+
+export function createJsonlSplitter(onRecord) {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const flush = (line) => {
+    const trimmed = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (!trimmed) return;
+    let record;
+    try { record = JSON.parse(trimmed); } catch { throw new Error(`Malformed Pi event: ${trimmed.slice(0, 200)}`); }
+    onRecord(record);
+  };
+  return {
+    push(chunk) {
+      buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+      let i;
+      while ((i = buffer.indexOf("\n")) !== -1) { flush(buffer.slice(0, i)); buffer = buffer.slice(i + 1); }
+    },
+    end() { buffer += decoder.decode(); flush(buffer); buffer = ""; }
+  };
+}
+
+export function getPiAvailability(cwd) {
+  const probe = binaryAvailable("pi", ["--version"], { cwd });
+  return { available: probe.available, version: probe.available ? probe.detail.trim() : null, detail: probe.detail };
+}
+
+export function getPiAuthStatus(cwd, provider) {
+  if (!provider) return { checked: false, ok: null, detail: "No default provider configured; Pi resolves credentials per model." };
+  const result = runCommand("pi", ["auth", "check", "--provider", provider, "--json"], { cwd });
+  return { checked: true, ok: result.status === 0, detail: (result.stdout || result.stderr).trim() };
+}
+
+export function buildPiArgs({ prompt, provider, model, thinking, tools, piSessionId, appendSystemPrompt }) {
+  const args = ["--mode", "json"];
+  if (provider) args.push("--provider", provider);
+  if (model) args.push("--model", model);
+  if (thinking) args.push("--thinking", thinking);
+  if (tools === "read-only") args.push("--tools", READ_ONLY_TOOLS);
+  if (piSessionId) args.push("--session-id", piSessionId);
+  if (appendSystemPrompt) args.push("--append-system-prompt", appendSystemPrompt);
+  args.push(prompt);
+  return args;
+}
+
+function assistantText(message) {
+  return (message?.content ?? []).filter((b) => b.type === "text").map((b) => b.text).join("");
+}
+
+export function runPiTurn({ cwd, onProgress, env = process.env, ...request }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("pi", buildPiArgs(request), { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    const state = { piSessionId: request.piSessionId ?? null, last: null, toolCalls: [], aborted: false, stderr: "", parseError: null };
+    const splitter = createJsonlSplitter((r) => {
+      if (r.type === "session") state.piSessionId = r.id;
+      else if (r.type === "message_end" && r.message?.role === "assistant") state.last = r.message;
+      else if (r.type === "tool_execution_start") onProgress?.(`pi: ${r.toolName}`);
+      else if (r.type === "tool_execution_end") state.toolCalls.push({ name: r.toolName, args: r.args, isError: r.isError });
+      else if (r.type === "agent_settled") state.aborted = Boolean(r.aborted);
+    });
+    const push = (fn) => { if (state.parseError) return; try { fn(); } catch (e) { state.parseError = e; child.kill(); } };
+    child.stdout.on("data", (c) => push(() => splitter.push(c)));
+    child.stderr.on("data", (c) => { state.stderr += c; });
+    child.on("error", reject);
+    child.on("close", (exitCode) => {
+      push(() => splitter.end());
+      if (state.parseError) return reject(state.parseError);
+      const stopReason = state.last?.stopReason ?? null;
+      const failed = exitCode !== 0 || ["error", "length"].includes(stopReason);
+      resolve({
+        status: state.aborted || stopReason === "aborted" ? "aborted" : failed ? "failed" : "completed",
+        piSessionId: state.piSessionId, finalText: assistantText(state.last), stopReason,
+        toolCalls: state.toolCalls, usage: state.last?.usage ?? null, stderr: state.stderr, exitCode, pid: child.pid
+      });
+    });
+  });
+}
+
+export function parseStructuredOutput(text) {
+  const fenced = [...String(text).matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)].map((m) => m[1]);
+  const candidates = fenced.length ? fenced : [String(text).slice(String(text).indexOf("{"), String(text).lastIndexOf("}") + 1)];
+  for (const c of candidates.reverse()) {
+    try { return { ok: true, value: JSON.parse(c), error: null }; } catch {}
+  }
+  return { ok: false, value: null, error: "No JSON object found in Pi output." };
+}
