@@ -1,7 +1,21 @@
 import { spawn } from "node:child_process";
-import { binaryAvailable, runCommand } from "./process.mjs";
+import { binaryAvailable, runCommand, terminateProcessTree } from "./process.mjs";
 
 const READ_ONLY_TOOLS = "read,grep,find,ls";
+const SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
+
+// Pi runs in its own process group, so a killed companion must take Pi down itself or Pi is orphaned.
+function forwardTerminationSignals(pid) {
+  const handlers = Object.entries(SIGNAL_EXIT_CODES).map(([signal, code]) => {
+    const handler = () => {
+      terminateProcessTree(pid);
+      process.exit(code);
+    };
+    process.on(signal, handler);
+    return [signal, handler];
+  });
+  return () => handlers.forEach(([signal, handler]) => process.off(signal, handler));
+}
 
 export function createJsonlSplitter(onRecord) {
   const decoder = new TextDecoder();
@@ -55,6 +69,7 @@ export function runPiTurn({ cwd, onProgress, onSpawn, env = process.env, ...requ
   return new Promise((resolve, reject) => {
     // Own process group, so terminateProcessTree(pid) also kills Pi's tool subprocesses.
     const child = spawn("pi", buildPiArgs(request), { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const releaseSignals = child.pid ? forwardTerminationSignals(child.pid) : () => {};
     if (child.pid) onSpawn?.(child.pid);
     const state = { piSessionId: request.piSessionId ?? null, last: null, toolCalls: [], toolArgs: new Map(), aborted: false, stderr: "", parseError: null };
     const splitter = createJsonlSplitter((r) => {
@@ -68,8 +83,9 @@ export function runPiTurn({ cwd, onProgress, onSpawn, env = process.env, ...requ
     child.stdout.on("data", (c) => push(() => splitter.push(c)));
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (c) => { state.stderr += c; });
-    child.on("error", reject);
+    child.on("error", (error) => { releaseSignals(); reject(error); });
     child.on("close", (exitCode) => {
+      releaseSignals();
       push(() => splitter.end());
       if (state.parseError) return reject(state.parseError);
       const stopReason = state.last?.stopReason ?? null;

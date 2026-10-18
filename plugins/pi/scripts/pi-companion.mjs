@@ -266,6 +266,7 @@ function emitProgress(onProgress, message, phase = null, extra = {}) {
 }
 
 // Cancel kills job.pid's process group, so point it at Pi (which runs in its own group) once spawned.
+// shortcut: a cancel landing between Pi's spawn and this write kills only the worker and orphans Pi; upgrade if it shows up by having cancel re-read the record after signalling and also kill any newly recorded pid.
 function recordJobPid(workspaceRoot, jobId, pid) {
   upsertJob(workspaceRoot, { id: jobId, pid });
   const stored = readStoredJob(workspaceRoot, jobId);

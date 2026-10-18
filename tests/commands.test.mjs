@@ -250,3 +250,20 @@ test("task-worker refuses a stored job from another workspace", async () => {
     assert.equal(fs.existsSync(argvFile), false);
   });
 });
+
+test("SIGTERM to a foreground companion also kills Pi", async () => {
+  const { repo, base } = setup();
+  const pidFile = path.join(makeTempDir(), "pid");
+  await withFakePi({ ...base, FAKE_PI_SCRIPT: "[]", FAKE_PI_SLEEP: "30000", FAKE_PI_PID_FILE: pidFile }, async (env) => {
+    const child = spawn(process.execPath, [SCRIPT, "task", "x", "--json"], { cwd: repo, env, stdio: "ignore" });
+    const exited = new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal })));
+    const pid = Number(await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8")));
+    await waitFor(() => {
+      const report = JSON.parse(companion(["status", "--json"], { cwd: repo, env }).stdout);
+      return report.running.some((entry) => entry.pid === pid);
+    });
+    child.kill("SIGTERM");
+    await waitFor(() => !isAlive(pid), { timeoutMs: 2000 });
+    assert.equal((await exited).code, 143);
+  });
+});
