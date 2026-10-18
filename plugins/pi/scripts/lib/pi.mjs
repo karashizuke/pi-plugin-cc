@@ -86,19 +86,28 @@ function tryObject(str) {
   try { const v = JSON.parse(str); return isPlainObject(v) ? v : undefined; } catch { return undefined; }
 }
 
+const MAX_SCAN = 256 * 1024;
+const MAX_PARSES = 50;
+
 export function parseStructuredOutput(text) {
   text = String(text);
   const fenced = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)].map((m) => m[1]).reverse();
   for (const c of fenced) { const v = tryObject(c); if (v) return { ok: true, value: v, error: null }; }
-  // shortcut: O(n^2) brace-pair scan; picks the object ending last, then the outermost one
-  const starts = [...text.matchAll(/\{/g)].map((m) => m.index);
-  for (let e = text.lastIndexOf("}"); e !== -1; e = text.lastIndexOf("}", e - 1)) {
-    for (const start of starts) {
-      if (start >= e) break;
-      const v = tryObject(text.slice(start, e + 1));
-      if (v) return { ok: true, value: v, error: null };
-    }
-    if (e === 0) break;
+  // One linear pass over the tail: collect balanced {...} spans (braces in JSON strings ignored),
+  // then try the last-closed spans first, with a hard cap on parses.
+  const tail = text.slice(-MAX_SCAN);
+  const open = [], spans = [];
+  let inStr = false, esc = false;
+  for (let i = 0; i < tail.length; i++) {
+    const c = tail[i];
+    if (inStr) { if (esc) esc = false; else if (c === "\\") esc = true; else if (c === '"') inStr = false; }
+    else if (c === '"') inStr = true;
+    else if (c === "{") open.push(i);
+    else if (c === "}" && open.length) spans.push([open.pop(), i]); // stray "}" with nothing open is ignored
+  }
+  for (let k = spans.length - 1, tries = 0; k >= 0 && tries < MAX_PARSES; k--, tries++) {
+    const v = tryObject(tail.slice(spans[k][0], spans[k][1] + 1));
+    if (v) return { ok: true, value: v, error: null };
   }
   return { ok: false, value: null, error: "No JSON object found in Pi output." };
 }

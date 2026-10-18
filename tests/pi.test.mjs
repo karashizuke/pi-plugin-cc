@@ -63,6 +63,26 @@ test("parseStructuredOutput returns the last plain JSON object", () => {
   assert.equal(parseStructuredOutput("```json\n[1,2]\n```").ok, false);
 });
 
+test("parseStructuredOutput ignores braces inside JSON strings", () => {
+  assert.deepEqual(parseStructuredOutput('x {"s":"a}b{c"} y').value, { s: "a}b{c" });
+});
+
+test("parseStructuredOutput stays fast on pathological brace input", () => {
+  const t0 = performance.now();
+  const r = parseStructuredOutput("{".repeat(20000) + ' {"ok":true}');
+  const ms = performance.now() - t0;
+  assert.deepEqual(r.value, { ok: true });
+  assert.ok(ms < 500, `took ${ms}ms`);
+});
+
+test("parseStructuredOutput stays fast on deeply nested unparseable braces", () => {
+  const t0 = performance.now();
+  const r = parseStructuredOutput("{".repeat(2000) + "}".repeat(2000));
+  const ms = performance.now() - t0;
+  assert.equal(r.ok, false);
+  assert.ok(ms < 500, `took ${ms}ms`);
+});
+
 test("runPiTurn surfaces onProgress errors rather than reporting a parse error", async () => {
   const script = [{ type: "tool_execution_start", toolCallId: "c1", toolName: "read", args: {} }];
   await assert.rejects(
