@@ -2,9 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { initGitRepo, makeTempDir, run, withFakePi } from "./helpers.mjs";
+import { writeJobFile } from "../plugins/pi/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(ROOT, "plugins", "pi", "scripts", "pi-companion.mjs");
@@ -85,12 +87,8 @@ test("--resume-last is scoped to the Claude session", async () => {
       cwd: repo,
       env: { ...env, PI_COMPANION_SESSION_ID: "claude-2" }
     });
-    if (second.status === 0) {
-      const argv = readArgv(argvFile);
-      assert.notEqual(argv[argv.indexOf("--session-id") + 1], "p1");
-    } else {
-      assert.notEqual(second.status, 0);
-    }
+    assert.notEqual(second.status, 0);
+    assert.match(second.stderr, /No previous Pi task session/);
   });
 });
 
@@ -187,5 +185,68 @@ test("review returns raw text when structured output cannot be parsed", async ()
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /Could not parse structured output/);
     assert.match(result.stdout, /looks fine to me/);
+  });
+});
+
+function commitAndModify(repo) {
+  fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+  run("git", ["add", "a.txt"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+}
+
+const isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+test("cancel terminates a foreground run and keeps it cancelled", async () => {
+  const { repo, base } = setup();
+  const pidFile = path.join(makeTempDir(), "pid");
+  await withFakePi({ ...base, FAKE_PI_SCRIPT: "[]", FAKE_PI_SLEEP: "30000", FAKE_PI_PID_FILE: pidFile }, async (env) => {
+    const child = spawn(process.execPath, [SCRIPT, "task", "x", "--json"], { cwd: repo, env, stdio: "ignore" });
+    const exited = new Promise((resolve) => child.on("exit", resolve));
+    const pid = Number(await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8")));
+    const job = await waitFor(() => {
+      const report = JSON.parse(companion(["status", "--json"], { cwd: repo, env }).stdout);
+      return report.running.find((entry) => entry.pid === pid);
+    });
+    const cancelled = companion(["cancel", job.id, "--json"], { cwd: repo, env });
+    assert.equal(cancelled.status, 0, cancelled.stderr);
+    const out = JSON.parse(cancelled.stdout);
+    assert.equal(out.status, "cancelled");
+    assert.equal(out.delivered, true);
+    await waitFor(() => !isAlive(pid));
+    await exited;
+    const status = JSON.parse(companion(["status", job.id, "--json"], { cwd: repo, env }).stdout);
+    assert.equal(status.job.status, "cancelled");
+  });
+});
+
+test("review rejects focus text", async () => {
+  const { repo, base } = setup();
+  commitAndModify(repo);
+  await withFakePi({ ...base, FAKE_PI_SCRIPT: JSON.stringify(okScript()) }, (env) => {
+    const result = companion(["review", "check auth", "--json"], { cwd: repo, env });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /\/pi:adversarial-review check auth/);
+  });
+});
+
+test("task-worker refuses a stored job from another workspace", async () => {
+  const { repo, argvFile, base } = setup();
+  const previous = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.CLAUDE_PLUGIN_DATA = base.CLAUDE_PLUGIN_DATA;
+  try {
+    writeJobFile(repo, "task-planted", {
+      id: "task-planted",
+      workspaceRoot: makeTempDir(),
+      request: { cwd: repo, prompt: "planted", write: true, jobId: "task-planted" }
+    });
+  } finally {
+    if (previous == null) delete process.env.CLAUDE_PLUGIN_DATA; else process.env.CLAUDE_PLUGIN_DATA = previous;
+  }
+  await withFakePi({ ...base, FAKE_PI_SCRIPT: JSON.stringify(okScript()) }, (env) => {
+    const result = companion(["task-worker", "--cwd", repo, "--job-id", "task-planted"], { cwd: repo, env });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /workspace/i);
+    assert.equal(fs.existsSync(argvFile), false);
   });
 });

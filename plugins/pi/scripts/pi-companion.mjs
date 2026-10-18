@@ -54,7 +54,7 @@ const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
 const VALID_REASONING_EFFORTS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "none"]);
 const DEFAULT_CONTINUE_PROMPT =
-  "Continue from the current thread state. Pick the next highest-value step and follow through until the task is resolved.";
+  "Continue from the current session state. Pick the next highest-value step and follow through until the task is resolved.";
 const SESSION_RUNTIME = { mode: "direct", label: "direct", detail: "Pi runs one process per turn; there is no shared runtime." };
 const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the previous Claude turn.";
 
@@ -265,8 +265,20 @@ function emitProgress(onProgress, message, phase = null, extra = {}) {
   onProgress?.({ message, phase, ...extra });
 }
 
+// Cancel kills job.pid's process group, so point it at Pi (which runs in its own group) once spawned.
+function recordJobPid(workspaceRoot, jobId, pid) {
+  upsertJob(workspaceRoot, { id: jobId, pid });
+  const stored = readStoredJob(workspaceRoot, jobId);
+  if (stored) {
+    writeJobFile(workspaceRoot, jobId, { ...stored, pid });
+  }
+}
+
 // Wraps runPiTurn with the progress lines job-control recognizes ("starting pi", "pi error:").
-async function runPiTurnWithProgress(request) {
+async function runPiTurnWithProgress({ jobWorkspaceRoot, jobId, ...request }) {
+  if (jobId) {
+    request.onSpawn = (pid) => recordJobPid(jobWorkspaceRoot, jobId, pid);
+  }
   emitProgress(request.onProgress, `Starting Pi session ${request.piSessionId}.`, "starting", {
     piSessionId: request.piSessionId
   });
@@ -281,6 +293,14 @@ async function runPiTurnWithProgress(request) {
 
 function toExitStatus(result) {
   return result.status === "completed" ? 0 : 1;
+}
+
+function validateReviewRequest(target, focusText) {
+  if (focusText.trim()) {
+    throw new Error(
+      `\`/pi:review\` does not support custom focus text. Retry with \`/pi:adversarial-review ${focusText.trim()}\` for focused review instructions.`
+    );
+  }
 }
 
 function renderStatusPayload(report, asJson) {
@@ -363,6 +383,8 @@ async function executeReviewRun(request) {
     ...resolveModelSelection(request.model, context.repoRoot),
     tools: "read-only",
     piSessionId: request.jobId,
+    jobWorkspaceRoot: resolveWorkspaceRoot(request.cwd),
+    jobId: request.jobId,
     onProgress: request.onProgress
   });
   const structured = parseStructuredOutput(result.finalText);
@@ -440,6 +462,8 @@ async function executeTaskRun(request) {
     thinking: request.effort,
     tools: request.write ? "write" : "read-only",
     piSessionId: resumeId ?? request.jobId,
+    jobWorkspaceRoot: workspaceRoot,
+    jobId: request.jobId,
     onProgress: request.onProgress
   });
 
@@ -647,6 +671,7 @@ async function handleReviewCommand(argv, config) {
     scope: options.scope
   });
 
+  config.validateRequest?.(target, focusText);
   const metadata = buildReviewJobMetadata(config.reviewName, target);
   const job = createCompanionJob({
     prefix: "review",
@@ -675,7 +700,8 @@ async function handleReviewCommand(argv, config) {
 
 async function handleReview(argv) {
   return handleReviewCommand(argv, {
-    reviewName: "Review"
+    reviewName: "Review",
+    validateRequest: validateReviewRequest
   });
 }
 
@@ -756,6 +782,10 @@ async function handleTaskWorker(argv) {
   const storedJob = readStoredJob(workspaceRoot, options["job-id"]);
   if (!storedJob) {
     throw new Error(`No stored job found for ${options["job-id"]}.`);
+  }
+
+  if (storedJob.workspaceRoot !== workspaceRoot) {
+    throw new Error(`Stored job ${options["job-id"]} belongs to workspace ${storedJob.workspaceRoot}, not ${workspaceRoot}; refusing to run it.`);
   }
 
   const request = storedJob.request;
@@ -867,6 +897,18 @@ function handleTaskResumeCandidate(argv) {
   outputCommandResult(payload, rendered, options.json);
 }
 
+function processGroupAlive(pid) {
+  if (!Number.isFinite(pid)) {
+    return false;
+  }
+  try {
+    process.kill(process.platform === "win32" ? pid : -pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
 async function handleCancel(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
@@ -877,10 +919,20 @@ async function handleCancel(argv) {
   const reference = positionals[0] ?? "";
   const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { env: process.env });
   const existing = readStoredJob(workspaceRoot, job.id) ?? {};
+  const pid = job.pid ?? Number.NaN;
 
-  // The background worker is a detached process-group leader and Pi runs in its group, so this kills Pi too.
-  terminateProcessTree(job.pid ?? Number.NaN);
-  appendLogLine(job.logFile, "Cancelled by user.");
+  // job.pid is Pi's process-group leader (or a not-yet-spawned background worker). Mark the job cancelled
+  // before signalling so the runner, which re-reads the record when Pi exits, cannot overwrite it.
+  if (!processGroupAlive(pid)) {
+    const payload = { jobId: job.id, status: job.status, title: job.title, delivered: false };
+    outputCommandResult(
+      payload,
+      `Could not cancel ${job.id}: no running process group for pid ${job.pid ?? "unknown"}. Check /pi:status ${job.id}.\n`,
+      options.json
+    );
+    process.exitCode = 1;
+    return;
+  }
 
   const completedAt = nowIso();
   const nextJob = {
@@ -906,10 +958,14 @@ async function handleCancel(argv) {
     completedAt
   });
 
+  const { delivered } = terminateProcessTree(pid);
+  appendLogLine(job.logFile, "Cancelled by user.");
+
   const payload = {
     jobId: job.id,
     status: "cancelled",
-    title: job.title
+    title: job.title,
+    delivered
   };
 
   outputCommandResult(payload, renderCancelReport(nextJob), options.json);

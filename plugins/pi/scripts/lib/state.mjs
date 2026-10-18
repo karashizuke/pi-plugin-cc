@@ -26,6 +26,22 @@ function defaultState() {
   };
 }
 
+// The shared os.tmpdir() fallback could be pre-created by another local user, so it must be ours and private.
+export function ensurePrivateStateRoot(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(dir);
+  const problem = !stat.isDirectory()
+    ? "it is not a directory (or is a symlink)"
+    : typeof process.getuid === "function" && stat.uid !== process.getuid()
+      ? "it is owned by another user"
+      : (stat.mode & 0o077) !== 0
+        ? `its mode is ${(stat.mode & 0o777).toString(8)}, expected 700`
+        : null;
+  if (problem) {
+    throw new Error(`Refusing to use Pi companion state directory ${dir}: ${problem}. Remove it or set CLAUDE_PLUGIN_DATA.`);
+  }
+}
+
 export function resolveStateDir(cwd) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   let canonicalWorkspaceRoot = workspaceRoot;
@@ -40,6 +56,9 @@ export function resolveStateDir(cwd) {
   const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
   const pluginDataDir = process.env[PLUGIN_DATA_ENV];
   const stateRoot = pluginDataDir ? path.join(pluginDataDir, "state") : FALLBACK_STATE_ROOT_DIR;
+  if (!pluginDataDir) {
+    ensurePrivateStateRoot(stateRoot);
+  }
   return path.join(stateRoot, `${slug}-${hash}`);
 }
 

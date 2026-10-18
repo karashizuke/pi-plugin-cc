@@ -42,7 +42,8 @@ export function buildPiArgs({ prompt, provider, model, thinking, tools, piSessio
   if (tools === "read-only") args.push("--tools", READ_ONLY_TOOLS);
   if (piSessionId) args.push("--session-id", piSessionId);
   if (appendSystemPrompt) args.push("--append-system-prompt", appendSystemPrompt);
-  args.push(prompt);
+  // A leading "-" would let the prompt be parsed as a Pi flag (e.g. --tools); a newline prefix keeps it positional.
+  args.push(String(prompt).startsWith("-") ? `\n${prompt}` : prompt);
   return args;
 }
 
@@ -50,9 +51,11 @@ function assistantText(message) {
   return (message?.content ?? []).filter((b) => b.type === "text").map((b) => b.text).join("");
 }
 
-export function runPiTurn({ cwd, onProgress, env = process.env, ...request }) {
+export function runPiTurn({ cwd, onProgress, onSpawn, env = process.env, ...request }) {
   return new Promise((resolve, reject) => {
-    const child = spawn("pi", buildPiArgs(request), { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    // Own process group, so terminateProcessTree(pid) also kills Pi's tool subprocesses.
+    const child = spawn("pi", buildPiArgs(request), { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    if (child.pid) onSpawn?.(child.pid);
     const state = { piSessionId: request.piSessionId ?? null, last: null, toolCalls: [], toolArgs: new Map(), aborted: false, stderr: "", parseError: null };
     const splitter = createJsonlSplitter((r) => {
       if (r.type === "session") state.piSessionId = r.id;

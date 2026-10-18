@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { makeTempDir } from "./helpers.mjs";
-import { resolveJobFile, resolveJobLogFile, resolveStateDir, resolveStateFile, saveState } from "../plugins/pi/scripts/lib/state.mjs";
+import { ensurePrivateStateRoot, resolveJobFile, resolveJobLogFile, resolveStateDir, resolveStateFile, saveState } from "../plugins/pi/scripts/lib/state.mjs";
 
 test("resolveStateDir uses a temp-backed per-workspace directory", () => {
   const workspace = makeTempDir();
@@ -102,4 +102,27 @@ test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", 
       .flatMap((jobId) => [`${jobId}.json`, `${jobId}.log`])
       .sort()
   );
+});
+
+test("ensurePrivateStateRoot creates the fallback root with mode 0700", () => {
+  const root = path.join(makeTempDir(), "pi-companion");
+  ensurePrivateStateRoot(root);
+  assert.equal(fs.lstatSync(root).mode & 0o777, 0o700);
+  ensurePrivateStateRoot(root);
+});
+
+test("ensurePrivateStateRoot rejects a pre-existing world-writable root", () => {
+  const root = path.join(makeTempDir(), "pi-companion");
+  fs.mkdirSync(root);
+  fs.chmodSync(root, 0o777);
+  assert.throws(() => ensurePrivateStateRoot(root), /Refusing to use Pi companion state directory/);
+});
+
+test("ensurePrivateStateRoot rejects a symlinked root", () => {
+  const parent = makeTempDir();
+  const target = path.join(parent, "target");
+  fs.mkdirSync(target, { mode: 0o700 });
+  const root = path.join(parent, "pi-companion");
+  fs.symlinkSync(target, root);
+  assert.throws(() => ensurePrivateStateRoot(root), /Refusing to use Pi companion state directory/);
 });

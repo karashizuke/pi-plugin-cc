@@ -124,3 +124,17 @@ test("buildPiArgs: appendSystemPrompt goes right before the prompt", () => {
   assert.deepEqual(buildPiArgs({ prompt: "p", appendSystemPrompt: "x.md" }),
     ["--mode", "json", "--append-system-prompt", "x.md", "p"]);
 });
+
+test("buildPiArgs: a prompt starting with - cannot be read as a flag", () => {
+  const args = buildPiArgs({ prompt: "--tools bash", tools: "read-only" });
+  assert.equal(args.at(-1), "\n--tools bash");
+  assert.equal(args.filter((a) => a === "--tools").length, 1);
+  assert.equal(args[args.indexOf("--tools") + 1], "read,grep,find,ls");
+});
+
+test("runPiTurn reports the Pi pid through onSpawn", async () => {
+  let spawned = null;
+  const result = await withFakePi({ FAKE_PI_SCRIPT: "[]" }, (env) =>
+    runPiTurn({ cwd: process.cwd(), prompt: "go", tools: "write", env, onSpawn: (pid) => { spawned = pid; } }));
+  assert.equal(spawned, result.pid);
+});
