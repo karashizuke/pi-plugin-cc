@@ -93,6 +93,7 @@ export function parseStructuredOutput(text) {
   text = String(text);
   const fenced = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)].map((m) => m[1]).reverse();
   for (const c of fenced) { const v = tryObject(c); if (v) return { ok: true, value: v, error: null }; }
+  // A 256 KiB cut landing mid-object can lose that object.
   // One linear pass over the tail: collect balanced {...} spans (braces in JSON strings ignored),
   // then try the last-closed spans first, with a hard cap on parses.
   const tail = text.slice(-MAX_SCAN);
@@ -101,9 +102,9 @@ export function parseStructuredOutput(text) {
   for (let i = 0; i < tail.length; i++) {
     const c = tail[i];
     if (inStr) { if (esc) esc = false; else if (c === "\\") esc = true; else if (c === '"') inStr = false; }
-    else if (c === '"') inStr = true;
     else if (c === "{") open.push(i);
-    else if (c === "}" && open.length) spans.push([open.pop(), i]); // stray "}" with nothing open is ignored
+    else if (c === "}") { if (open.length) spans.push([open.pop(), i]); inStr = esc = false; } // stray "}" ignored
+    else if (c === '"' && open.length) inStr = true; // quotes outside any object are prose
   }
   for (let k = spans.length - 1, tries = 0; k >= 0 && tries < MAX_PARSES; k--, tries++) {
     const v = tryObject(tail.slice(spans[k][0], spans[k][1] + 1));

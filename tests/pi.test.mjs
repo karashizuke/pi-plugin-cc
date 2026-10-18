@@ -83,6 +83,12 @@ test("parseStructuredOutput stays fast on deeply nested unparseable braces", () 
   assert.ok(ms < 500, `took ${ms}ms`);
 });
 
+test("parseStructuredOutput ignores quotes in prose outside objects", () => {
+  assert.deepEqual(parseStructuredOutput('the 5" pipe {"v":1}').value, { v: 1 });
+  assert.deepEqual(parseStructuredOutput('a stray " then {"v":2}').value, { v: 2 });
+  assert.deepEqual(parseStructuredOutput('x {"s":"a\\"}b"} y').value, { s: 'a"}b' });
+});
+
 test("runPiTurn surfaces onProgress errors rather than reporting a parse error", async () => {
   const script = [{ type: "tool_execution_start", toolCallId: "c1", toolName: "read", args: {} }];
   await assert.rejects(
