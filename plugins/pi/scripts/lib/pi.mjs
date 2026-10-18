@@ -5,11 +5,12 @@ const READ_ONLY_TOOLS = "read,grep,find,ls";
 const SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
 
 // Pi runs in its own process group, so a killed companion must take Pi down itself or Pi is orphaned.
-function forwardTerminationSignals(pid) {
+// onSignal lets the caller record the termination before the process exits.
+function forwardTerminationSignals(pid, onSignal) {
   const handlers = Object.entries(SIGNAL_EXIT_CODES).map(([signal, code]) => {
     const handler = () => {
       terminateProcessTree(pid);
-      process.exit(code);
+      try { onSignal?.(signal); } finally { process.exit(code); }
     };
     process.on(signal, handler);
     return [signal, handler];
@@ -56,8 +57,8 @@ export function buildPiArgs({ prompt, provider, model, thinking, tools, piSessio
   if (tools === "read-only") args.push("--tools", READ_ONLY_TOOLS);
   if (piSessionId) args.push("--session-id", piSessionId);
   if (appendSystemPrompt) args.push("--append-system-prompt", appendSystemPrompt);
-  // A leading "-" would let the prompt be parsed as a Pi flag (e.g. --tools); a newline prefix keeps it positional.
-  args.push(String(prompt).startsWith("-") ? `\n${prompt}` : prompt);
+  // After "--" Pi reads the prompt as a message, but a leading "@" is still a file include, so break it with a newline.
+  args.push("--", String(prompt).startsWith("@") ? `\n${prompt}` : prompt);
   return args;
 }
 
@@ -65,11 +66,11 @@ function assistantText(message) {
   return (message?.content ?? []).filter((b) => b.type === "text").map((b) => b.text).join("");
 }
 
-export function runPiTurn({ cwd, onProgress, onSpawn, env = process.env, ...request }) {
+export function runPiTurn({ cwd, onProgress, onSpawn, onSignal, env = process.env, ...request }) {
   return new Promise((resolve, reject) => {
     // Own process group, so terminateProcessTree(pid) also kills Pi's tool subprocesses.
     const child = spawn("pi", buildPiArgs(request), { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
-    const releaseSignals = child.pid ? forwardTerminationSignals(child.pid) : () => {};
+    const releaseSignals = child.pid ? forwardTerminationSignals(child.pid, onSignal) : () => {};
     if (child.pid) onSpawn?.(child.pid);
     const state = { piSessionId: request.piSessionId ?? null, last: null, toolCalls: [], toolArgs: new Map(), aborted: false, stderr: "", parseError: null };
     const splitter = createJsonlSplitter((r) => {

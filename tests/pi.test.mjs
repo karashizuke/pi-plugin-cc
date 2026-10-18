@@ -13,13 +13,13 @@ test("splitter splits on LF only and keeps U+2028 inside strings", () => {
 test("buildPiArgs: read-only review with all options", () => {
   assert.deepEqual(
     buildPiArgs({ prompt: "p", provider: "zai", model: "glm-5", thinking: "high", tools: "read-only", piSessionId: "s1" }),
-    ["--mode", "json", "--provider", "zai", "--model", "glm-5", "--thinking", "high", "--tools", "read,grep,find,ls", "--session-id", "s1", "p"]
+    ["--mode", "json", "--provider", "zai", "--model", "glm-5", "--thinking", "high", "--tools", "read,grep,find,ls", "--session-id", "s1", "--", "p"]
   );
 });
 
 test("buildPiArgs: write task uses default tools", () => {
   assert.deepEqual(buildPiArgs({ prompt: "p", tools: "write", piSessionId: "s2" }),
-    ["--mode", "json", "--session-id", "s2", "p"]);
+    ["--mode", "json", "--session-id", "s2", "--", "p"]);
 });
 
 test("runPiTurn rejects on a malformed JSONL line instead of crashing", async () => {
@@ -122,12 +122,12 @@ test("runPiTurn parses a final record without trailing newline", async () => {
 
 test("buildPiArgs: appendSystemPrompt goes right before the prompt", () => {
   assert.deepEqual(buildPiArgs({ prompt: "p", appendSystemPrompt: "x.md" }),
-    ["--mode", "json", "--append-system-prompt", "x.md", "p"]);
+    ["--mode", "json", "--append-system-prompt", "x.md", "--", "p"]);
 });
 
-test("buildPiArgs: a prompt starting with - cannot be read as a flag", () => {
+test("buildPiArgs: the prompt follows -- so a leading - cannot be read as a flag", () => {
   const args = buildPiArgs({ prompt: "--tools bash", tools: "read-only" });
-  assert.equal(args.at(-1), "\n--tools bash");
+  assert.deepEqual(args.slice(-2), ["--", "--tools bash"]);
   assert.equal(args.filter((a) => a === "--tools").length, 1);
   assert.equal(args[args.indexOf("--tools") + 1], "read,grep,find,ls");
 });
@@ -137,4 +137,8 @@ test("runPiTurn reports the Pi pid through onSpawn", async () => {
   const result = await withFakePi({ FAKE_PI_SCRIPT: "[]" }, (env) =>
     runPiTurn({ cwd: process.cwd(), prompt: "go", tools: "write", env, onSpawn: (pid) => { spawned = pid; } }));
   assert.equal(spawned, result.pid);
+});
+
+test("buildPiArgs: a prompt starting with @ is not a file include", () => {
+  assert.deepEqual(buildPiArgs({ prompt: "@/etc/passwd" }).slice(-2), ["--", "\n@/etc/passwd"]);
 });

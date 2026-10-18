@@ -55,7 +55,8 @@ function looksLikeMissingProcessMessage(text) {
 }
 
 export function terminateProcessTree(pid, options = {}) {
-  if (!Number.isFinite(pid)) {
+  // pid 0/1 would turn the group kill into kill(0) (our own group) or kill(-1) (every process we may signal).
+  if (!Number.isInteger(pid) || pid <= 1) {
     return { attempted: false, delivered: false, method: null };
   }
 

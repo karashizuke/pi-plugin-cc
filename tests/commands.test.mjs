@@ -6,7 +6,8 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { initGitRepo, makeTempDir, run, withFakePi } from "./helpers.mjs";
-import { writeJobFile } from "../plugins/pi/scripts/lib/state.mjs";
+import { readJobFile, resolveJobFile, upsertJob, writeJobFile } from "../plugins/pi/scripts/lib/state.mjs";
+import { createJobProgressUpdater } from "../plugins/pi/scripts/lib/tracked-jobs.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(ROOT, "plugins", "pi", "scripts", "pi-companion.mjs");
@@ -265,5 +266,49 @@ test("SIGTERM to a foreground companion also kills Pi", async () => {
     child.kill("SIGTERM");
     await waitFor(() => !isAlive(pid), { timeoutMs: 2000 });
     assert.equal((await exited).code, 143);
+    const report = JSON.parse(companion(["status", "--json"], { cwd: repo, env }).stdout);
+    assert.equal(report.running.length, 0);
+    assert.equal(report.latestFinished.status, "failed");
+    assert.match(report.latestFinished.errorMessage, /SIGTERM/);
+    const resumed = companion(["task", "--resume-last", "go on", "--json"], { cwd: repo, env: { ...env, FAKE_PI_SLEEP: "" } });
+    assert.doesNotMatch(resumed.stderr, /still running/);
+  });
+});
+
+function withPluginData(dir, fn) {
+  const previous = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.CLAUDE_PLUGIN_DATA = dir;
+  try { return fn(); } finally {
+    if (previous == null) delete process.env.CLAUDE_PLUGIN_DATA; else process.env.CLAUDE_PLUGIN_DATA = previous;
+  }
+}
+
+test("cancel of a running job whose process is gone marks it cancelled", async () => {
+  const { repo, base } = setup();
+  const deadPid = run(process.execPath, ["-e", ""]).pid;
+  withPluginData(base.CLAUDE_PLUGIN_DATA, () => {
+    const record = { id: "task-stale", status: "running", phase: "running", pid: deadPid, jobClass: "task", workspaceRoot: repo, sessionId: "claude-1" };
+    writeJobFile(repo, "task-stale", record);
+    upsertJob(repo, record);
+  });
+  await withFakePi(base, (env) => {
+    const result = companion(["cancel", "task-stale", "--json"], { cwd: repo, env });
+    assert.equal(result.status, 0, result.stderr);
+    const out = JSON.parse(result.stdout);
+    assert.equal(out.status, "cancelled");
+    assert.equal(out.delivered, false);
+    const status = JSON.parse(companion(["status", "task-stale", "--json"], { cwd: repo, env }).stdout);
+    assert.equal(status.job.status, "cancelled");
+  });
+});
+
+test("progress after cancel does not overwrite the cancelled phase", () => {
+  const { repo, base } = setup();
+  withPluginData(base.CLAUDE_PLUGIN_DATA, () => {
+    const record = { id: "task-c", status: "cancelled", phase: "cancelled", workspaceRoot: repo };
+    writeJobFile(repo, "task-c", record);
+    upsertJob(repo, record);
+    createJobProgressUpdater(repo, "task-c")({ message: "Pi error: killed", phase: "failed" });
+    assert.equal(readJobFile(resolveJobFile(repo, "task-c")).phase, "cancelled");
   });
 });

@@ -34,11 +34,13 @@ export function ensurePrivateStateRoot(dir) {
     ? "it is not a directory (or is a symlink)"
     : typeof process.getuid === "function" && stat.uid !== process.getuid()
       ? "it is owned by another user"
-      : (stat.mode & 0o077) !== 0
-        ? `its mode is ${(stat.mode & 0o777).toString(8)}, expected 700`
-        : null;
+      : null;
   if (problem) {
     throw new Error(`Refusing to use Pi companion state directory ${dir}: ${problem}. Remove it or set CLAUDE_PLUGIN_DATA.`);
+  }
+  // Windows reports 0o666/0o777 modes regardless of ACLs, so only tighten on POSIX.
+  if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
+    fs.chmodSync(dir, 0o700);
   }
 }
 

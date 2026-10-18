@@ -53,3 +53,9 @@ test("terminateProcessTree treats missing Windows processes as already stopped",
   assert.equal(outcome.result.status, 128);
   assert.match(outcome.result.stdout, /not found/i);
 });
+
+test("terminateProcessTree refuses pid 0 and 1 instead of signalling every process", () => {
+  const killImpl = () => assert.fail("must not signal");
+  assert.equal(terminateProcessTree(0, { platform: "darwin", killImpl }).attempted, false);
+  assert.equal(terminateProcessTree(1, { platform: "darwin", killImpl }).attempted, false);
+});

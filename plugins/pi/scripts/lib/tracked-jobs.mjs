@@ -99,14 +99,19 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       return;
     }
 
-    upsertJob(workspaceRoot, patch);
-
     const jobFile = resolveJobFile(workspaceRoot, jobId);
-    if (!fs.existsSync(jobFile)) {
+    const storedJob = fs.existsSync(jobFile) ? readJobFile(jobFile) : null;
+    // Late progress (e.g. "Pi error" after a kill) must not overwrite what cancel recorded.
+    if (storedJob?.status === "cancelled") {
       return;
     }
 
-    const storedJob = readJobFile(jobFile);
+    upsertJob(workspaceRoot, patch);
+
+    if (!storedJob) {
+      return;
+    }
+
     writeJobFile(workspaceRoot, jobId, {
       ...storedJob,
       ...patch
@@ -210,4 +215,16 @@ export async function runTrackedJob(job, runner, options = {}) {
     });
     throw error;
   }
+}
+
+// Records a run that ended outside runTrackedJob (e.g. the companion was signalled), unless cancel already did.
+export function markJobTerminated(workspaceRoot, jobId, errorMessage) {
+  const stored = readStoredJobOrNull(workspaceRoot, jobId);
+  if (!stored || stored.status === "cancelled") {
+    return;
+  }
+  const completedAt = nowIso();
+  const patch = { status: "failed", phase: "failed", pid: null, errorMessage, completedAt };
+  writeJobFile(workspaceRoot, jobId, { ...stored, ...patch });
+  upsertJob(workspaceRoot, { id: jobId, ...patch });
 }

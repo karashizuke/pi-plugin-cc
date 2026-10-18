@@ -34,6 +34,7 @@ import {
   createJobProgressUpdater,
   createJobRecord,
   createProgressReporter,
+  markJobTerminated,
   nowIso,
   runTrackedJob,
   SESSION_ID_ENV
@@ -266,7 +267,9 @@ function emitProgress(onProgress, message, phase = null, extra = {}) {
 }
 
 // Cancel kills job.pid's process group, so point it at Pi (which runs in its own group) once spawned.
-// shortcut: a cancel landing between Pi's spawn and this write kills only the worker and orphans Pi; upgrade if it shows up by having cancel re-read the record after signalling and also kill any newly recorded pid.
+// shortcut: until this write lands, job.pid is still the worker/companion. In the background the worker's signal
+// handler then kills Pi; in the foreground cancel finds no process group and refuses with a retry message.
+// Upgrade if foreground cancels in that window matter: have cancel signal the companion itself.
 function recordJobPid(workspaceRoot, jobId, pid) {
   upsertJob(workspaceRoot, { id: jobId, pid });
   const stored = readStoredJob(workspaceRoot, jobId);
@@ -279,6 +282,7 @@ function recordJobPid(workspaceRoot, jobId, pid) {
 async function runPiTurnWithProgress({ jobWorkspaceRoot, jobId, ...request }) {
   if (jobId) {
     request.onSpawn = (pid) => recordJobPid(jobWorkspaceRoot, jobId, pid);
+    request.onSignal = (signal) => markJobTerminated(jobWorkspaceRoot, jobId, `Terminated by ${signal}.`);
   }
   emitProgress(request.onProgress, `Starting Pi session ${request.piSessionId}.`, "starting", {
     piSessionId: request.piSessionId
@@ -898,16 +902,26 @@ function handleTaskResumeCandidate(argv) {
   outputCommandResult(payload, rendered, options.json);
 }
 
-function processGroupAlive(pid) {
-  if (!Number.isFinite(pid)) {
-    return false;
+// "gone": no such process; "group": a process group we can signal (Pi, or a background worker); "alone": alive but
+// not a group leader (a foreground companion before Pi has spawned).
+function probeJobProcess(pid) {
+  const exists = (target) => {
+    try {
+      process.kill(target, 0);
+      return true;
+    } catch (error) {
+      return error?.code === "EPERM";
+    }
+  };
+  if (!Number.isInteger(pid) || pid <= 1 || !exists(pid)) {
+    return "gone";
   }
-  try {
-    process.kill(process.platform === "win32" ? pid : -pid, 0);
-    return true;
-  } catch (error) {
-    return error?.code === "EPERM";
-  }
+  return process.platform === "win32" || exists(-pid) ? "group" : "alone";
+}
+
+function writeJobStatus(workspaceRoot, job, existing, patch) {
+  writeJobFile(workspaceRoot, job.id, { ...existing, ...patch });
+  upsertJob(workspaceRoot, { id: job.id, ...patch });
 }
 
 async function handleCancel(argv) {
@@ -921,14 +935,13 @@ async function handleCancel(argv) {
   const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { env: process.env });
   const existing = readStoredJob(workspaceRoot, job.id) ?? {};
   const pid = job.pid ?? Number.NaN;
+  const state = probeJobProcess(pid);
 
-  // job.pid is Pi's process-group leader (or a not-yet-spawned background worker). Mark the job cancelled
-  // before signalling so the runner, which re-reads the record when Pi exits, cannot overwrite it.
-  if (!processGroupAlive(pid)) {
+  if (state === "alone") {
     const payload = { jobId: job.id, status: job.status, title: job.title, delivered: false };
     outputCommandResult(
       payload,
-      `Could not cancel ${job.id}: no running process group for pid ${job.pid ?? "unknown"}. Check /pi:status ${job.id}.\n`,
+      `Could not cancel ${job.id} yet: Pi has not started. Retry /pi:cancel ${job.id} in a moment.\n`,
       options.json
     );
     process.exitCode = 1;
@@ -936,31 +949,35 @@ async function handleCancel(argv) {
   }
 
   const completedAt = nowIso();
-  const nextJob = {
-    ...job,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    completedAt,
-    errorMessage: "Cancelled by user."
-  };
+  const note = state === "gone" ? "Cancelled by user (process already gone)." : "Cancelled by user.";
+  const cancelPatch = { status: "cancelled", phase: "cancelled", pid: null, completedAt, errorMessage: note };
+  const nextJob = { ...job, ...cancelPatch };
 
-  writeJobFile(workspaceRoot, job.id, {
-    ...existing,
-    ...nextJob,
-    cancelledAt: completedAt
-  });
-  upsertJob(workspaceRoot, {
-    id: job.id,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    errorMessage: "Cancelled by user.",
-    completedAt
-  });
+  // Mark the job cancelled before signalling so the runner, which re-reads the record when Pi exits, cannot overwrite it.
+  writeJobStatus(workspaceRoot, job, existing, { ...cancelPatch, cancelledAt: completedAt });
 
-  const { delivered } = terminateProcessTree(pid);
-  appendLogLine(job.logFile, "Cancelled by user.");
+  let delivered = false;
+  if (state === "group") {
+    try {
+      delivered = terminateProcessTree(pid).delivered;
+    } catch (error) {
+      writeJobFile(workspaceRoot, job.id, existing);
+      upsertJob(workspaceRoot, {
+        id: job.id,
+        status: job.status,
+        phase: job.phase ?? null,
+        pid: job.pid ?? null,
+        completedAt: job.completedAt ?? null,
+        errorMessage: job.errorMessage ?? null
+      });
+      const message = error instanceof Error ? error.message : String(error);
+      const payload = { jobId: job.id, status: job.status, title: job.title, delivered: false, error: message };
+      outputCommandResult(payload, `Could not cancel ${job.id}: ${message}\n`, options.json);
+      process.exitCode = 1;
+      return;
+    }
+  }
+  appendLogLine(job.logFile, note);
 
   const payload = {
     jobId: job.id,
