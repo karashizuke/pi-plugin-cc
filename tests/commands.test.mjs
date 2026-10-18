@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { initGitRepo, makeTempDir, run, withFakePi } from "./helpers.mjs";
-import { readJobFile, resolveJobFile, upsertJob, writeJobFile } from "../plugins/pi/scripts/lib/state.mjs";
+import { listJobs, readJobFile, resolveJobFile, resolveJobsDir, upsertJob, writeJobFile } from "../plugins/pi/scripts/lib/state.mjs";
 import { createJobProgressUpdater } from "../plugins/pi/scripts/lib/tracked-jobs.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -312,3 +312,31 @@ test("progress after cancel does not overwrite the cancelled phase", () => {
     assert.equal(readJobFile(resolveJobFile(repo, "task-c")).phase, "cancelled");
   });
 });
+
+test("SessionEnd cleanup is not undone when the killed run finishes", async () => {
+  const { repo, base } = setup();
+  const pidFile = path.join(makeTempDir(), "pid");
+  const hook = path.join(ROOT, "plugins", "pi", "scripts", "session-lifecycle-hook.mjs");
+  await withFakePi({ ...base, FAKE_PI_SCRIPT: "[]", FAKE_PI_SLEEP: "30000", FAKE_PI_PID_FILE: pidFile }, async (env) => {
+    const launched = companion(["task", "--background", "x", "--json"], { cwd: repo, env });
+    assert.equal(launched.status, 0, launched.stderr);
+    const pid = Number(await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8")));
+    // Wait until the job points at Pi, so the hook kills Pi rather than racing the worker's own state writes.
+    await waitFor(() => listJobsEnv(base.CLAUDE_PLUGIN_DATA, repo).some((j) => j[2] === pid));
+    const ended = run(process.execPath, [hook, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", session_id: "claude-1", cwd: repo }) });
+    assert.equal(ended.status, 0, ended.stderr);
+    const isAlive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    await waitFor(() => !isAlive());
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const previous = process.env.CLAUDE_PLUGIN_DATA;
+    process.env.CLAUDE_PLUGIN_DATA = base.CLAUDE_PLUGIN_DATA;
+    try {
+      assert.deepEqual(listJobs(repo), []);
+      assert.deepEqual(fs.readdirSync(resolveJobsDir(repo)), []);
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_PLUGIN_DATA; else process.env.CLAUDE_PLUGIN_DATA = previous;
+    }
+  });
+});
+function listJobsEnv(d, repo) { const p = process.env.CLAUDE_PLUGIN_DATA; process.env.CLAUDE_PLUGIN_DATA = d; try { return listJobs(repo).map((j) => [j.id, j.status, j.pid, j.sessionId, j.workspaceRoot]); } finally { process.env.CLAUDE_PLUGIN_DATA = p; } }
+

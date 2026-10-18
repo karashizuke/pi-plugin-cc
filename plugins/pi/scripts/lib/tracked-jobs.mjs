@@ -35,14 +35,14 @@ function normalizeProgressEvent(value) {
 
 export function appendLogLine(logFile, message) {
   const normalized = String(message ?? "").trim();
-  if (!logFile || !normalized) {
+  if (!logFile || !normalized || !fs.existsSync(logFile)) { // logs are created up front; a missing one was deleted (SessionEnd)
     return;
   }
   fs.appendFileSync(logFile, `[${nowIso()}] ${normalized}\n`, "utf8");
 }
 
 export function appendLogBlock(logFile, title, body) {
-  if (!logFile || !body) {
+  if (!logFile || !body || !fs.existsSync(logFile)) {
     return;
   }
   fs.appendFileSync(logFile, `\n[${nowIso()}] ${title}\n${String(body).trimEnd()}\n`, "utf8");
@@ -101,16 +101,13 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
 
     const jobFile = resolveJobFile(workspaceRoot, jobId);
     const storedJob = fs.existsSync(jobFile) ? readJobFile(jobFile) : null;
-    // Late progress (e.g. "Pi error" after a kill) must not overwrite what cancel recorded.
-    if (storedJob?.status === "cancelled") {
+    // Late progress (e.g. "Pi error" after a kill) must not overwrite what cancel recorded,
+    // nor resurrect a job that SessionEnd cleanup already deleted.
+    if (!storedJob || storedJob.status === "cancelled") {
       return;
     }
 
     upsertJob(workspaceRoot, patch);
-
-    if (!storedJob) {
-      return;
-    }
 
     writeJobFile(workspaceRoot, jobId, {
       ...storedJob,
@@ -156,8 +153,11 @@ export async function runTrackedJob(job, runner, options = {}) {
   writeJobFile(job.workspaceRoot, job.id, runningRecord);
   upsertJob(job.workspaceRoot, runningRecord);
 
-  // A cancel that landed while the runner was in flight wins; do not overwrite it.
-  const wasCancelled = () => readStoredJobOrNull(job.workspaceRoot, job.id)?.status === "cancelled";
+  // A cancel (or a SessionEnd cleanup that deleted the job) while the runner was in flight wins; do not overwrite or resurrect it.
+  const wasCancelled = () => {
+    const stored = readStoredJobOrNull(job.workspaceRoot, job.id);
+    return !stored || stored.status === "cancelled";
+  };
 
   try {
     const execution = await runner();
@@ -191,10 +191,10 @@ export async function runTrackedJob(job, runner, options = {}) {
     return execution;
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
-    const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
-    if (existing.status === "cancelled") {
+    if (wasCancelled()) {
       throw error;
     }
+    const existing = readStoredJobOrNull(job.workspaceRoot, job.id);
     const completedAt = nowIso();
     writeJobFile(job.workspaceRoot, job.id, {
       ...existing,

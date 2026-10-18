@@ -368,7 +368,7 @@ export function renderStatusReport(report) {
 
   if (report.needsReview) {
     lines.push("The stop-time review gate is enabled.");
-    lines.push("Ending the session will trigger a fresh Pi adversarial review and block if it finds issues.");
+    lines.push("Ending the session will run a stop-gate review task with Pi and block if it finds issues.");
   }
 
   return `${lines.join("\n").trimEnd()}\n`;

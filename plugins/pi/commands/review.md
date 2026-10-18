@@ -5,7 +5,7 @@ disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
 ---
 
-Run a Pi review through the shared built-in reviewer.
+Run a Pi review through the shared plugin runtime.
 
 Raw slash-command arguments:
 `$ARGUMENTS`

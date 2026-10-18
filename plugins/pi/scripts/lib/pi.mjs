@@ -83,7 +83,7 @@ export function runPiTurn({ cwd, onProgress, onSpawn, onSignal, env = process.en
       else if (r.type === "tool_execution_end") state.toolCalls.push({ name: r.toolName, args: state.toolArgs.get(r.toolCallId), isError: r.isError });
       else if (r.type === "agent_settled") state.aborted = Boolean(r.aborted);
     });
-    const push = (fn) => { if (state.parseError) return; try { fn(); } catch (e) { state.parseError = e; child.kill(); } };
+    const push = (fn) => { if (state.parseError) return; try { fn(); } catch (e) { state.parseError = e; terminateProcessTree(child.pid); } };
     child.stdout.on("data", (c) => push(() => splitter.push(c)));
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (c) => { state.stderr += c; });

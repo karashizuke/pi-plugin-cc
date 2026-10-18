@@ -271,11 +271,12 @@ function emitProgress(onProgress, message, phase = null, extra = {}) {
 // handler then kills Pi; in the foreground cancel finds no process group and refuses with a retry message.
 // Upgrade if foreground cancels in that window matter: have cancel signal the companion itself.
 function recordJobPid(workspaceRoot, jobId, pid) {
-  upsertJob(workspaceRoot, { id: jobId, pid });
   const stored = readStoredJob(workspaceRoot, jobId);
-  if (stored) {
-    writeJobFile(workspaceRoot, jobId, { ...stored, pid });
+  if (!stored) {
+    return; // job was deleted (SessionEnd cleanup); do not resurrect it
   }
+  upsertJob(workspaceRoot, { id: jobId, pid });
+  writeJobFile(workspaceRoot, jobId, { ...stored, pid });
 }
 
 // Wraps runPiTurn with the progress lines job-control recognizes ("starting pi", "pi error:").

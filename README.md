@@ -1,6 +1,6 @@
 # pi-plugin-cc
 
-A Claude Code plugin that lets you run code reviews and delegate tasks to the [Pi coding agent](https://github.com/badlogic/pi-mono) CLI from inside Claude Code.
+A Claude Code plugin that lets you run code reviews and delegate tasks to the [Pi coding agent](https://github.com/earendil-works/pi) CLI from inside Claude Code.
 
 This is a port of [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc) (Apache-2.0) that drives Pi instead of Codex. See [LICENSE](LICENSE) and [NOTICE](NOTICE); the ported files were modified to work with Pi.
 
@@ -12,11 +12,13 @@ This is a port of [openai/codex-plugin-cc](https://github.com/openai/codex-plugi
 ## Install
 
 ```
-/plugin marketplace add /Users/hosoi/github/karashizuke/pi-plugin-cc
+/plugin marketplace add karashizuke/pi-plugin-cc
 /plugin install pi@pi-plugin-cc
 /reload-plugins
 /pi:setup
 ```
+
+A local checkout works too: `/plugin marketplace add /path/to/pi-plugin-cc`.
 
 ## Commands
 
@@ -40,7 +42,7 @@ Not supported: `transfer` (Pi has no importer for Claude Code sessions).
 
 ## Safety
 
-`/pi:rescue` defaults to `--write`, which runs Pi with its `bash`, `edit` and `write` tools. Those run outside Claude Code's permission system, so Pi can modify files and run commands without prompting. Reviews run Pi read-only.
+`/pi:rescue` defaults to `--write`, which runs Pi with its `bash`, `edit` and `write` tools. Those run outside Claude Code's permission system, so Pi can modify files and run commands without prompting. Reviews run Pi read-only. Pi still loads AGENTS.md/CLAUDE.md, and in a repo you have already trusted in Pi (or with `defaultProjectTrust: "always"`), its `.pi/extensions` run at startup.
 
 ## State
 
