@@ -1,0 +1,8 @@
+{
+  "name": "pi-plugin-cc",
+  "owner": { "name": "karashizuke" },
+  "metadata": { "description": "Use the Pi coding agent from Claude Code for delegation and code review." },
+  "plugins": [
+    { "name": "pi", "description": "Use Pi from Claude Code to review code or delegate tasks.", "source": "./plugins/pi" }
+  ]
+}
