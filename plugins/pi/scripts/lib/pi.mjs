@@ -9,8 +9,11 @@ const SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
 function forwardTerminationSignals(pid, onSignal) {
   const handlers = Object.entries(SIGNAL_EXIT_CODES).map(([signal, code]) => {
     const handler = () => {
-      terminateProcessTree(pid);
-      try { onSignal?.(signal); } finally { process.exit(code); }
+      try {
+        try { terminateProcessTree(pid); } finally { onSignal?.(signal); }
+      } finally {
+        process.exit(code);
+      }
     };
     process.on(signal, handler);
     return [signal, handler];

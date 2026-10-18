@@ -111,10 +111,17 @@ test("ensurePrivateStateRoot creates the fallback root with mode 0700", () => {
   ensurePrivateStateRoot(root);
 });
 
-test("ensurePrivateStateRoot tightens a pre-existing world-writable root we own", () => {
+test("ensurePrivateStateRoot rejects a pre-existing group/other-writable root", () => {
   const root = path.join(makeTempDir(), "pi-companion");
   fs.mkdirSync(root);
   fs.chmodSync(root, 0o777);
+  assert.throws(() => ensurePrivateStateRoot(root), /Refusing to use Pi companion state directory .*writable/);
+});
+
+test("ensurePrivateStateRoot tightens a pre-existing read-only-shared root we own", () => {
+  const root = path.join(makeTempDir(), "pi-companion");
+  fs.mkdirSync(root);
+  fs.chmodSync(root, 0o755);
   ensurePrivateStateRoot(root);
   assert.equal(fs.lstatSync(root).mode & 0o777, 0o700);
 });

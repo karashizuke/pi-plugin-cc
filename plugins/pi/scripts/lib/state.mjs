@@ -34,11 +34,13 @@ export function ensurePrivateStateRoot(dir) {
     ? "it is not a directory (or is a symlink)"
     : typeof process.getuid === "function" && stat.uid !== process.getuid()
       ? "it is owned by another user"
-      : null;
+      : process.platform !== "win32" && (stat.mode & 0o022) !== 0
+        ? `it is group/other writable (mode ${(stat.mode & 0o777).toString(8)}), so entries may have been planted`
+        : null;
   if (problem) {
     throw new Error(`Refusing to use Pi companion state directory ${dir}: ${problem}. Remove it or set CLAUDE_PLUGIN_DATA.`);
   }
-  // Windows reports 0o666/0o777 modes regardless of ACLs, so only tighten on POSIX.
+  // Read/execute-only sharing (e.g. 0755) is safe to tighten. Windows reports 0o666/0o777 regardless of ACLs, so skip it there.
   if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
     fs.chmodSync(dir, 0o700);
   }

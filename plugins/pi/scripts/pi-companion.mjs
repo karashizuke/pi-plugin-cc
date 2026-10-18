@@ -919,8 +919,11 @@ function probeJobProcess(pid) {
   return process.platform === "win32" || exists(-pid) ? "group" : "alone";
 }
 
+// No stored job file means only the index tracks this job; do not create a partial file (keeps rollback symmetric).
 function writeJobStatus(workspaceRoot, job, existing, patch) {
-  writeJobFile(workspaceRoot, job.id, { ...existing, ...patch });
+  if (Object.keys(existing).length > 0) {
+    writeJobFile(workspaceRoot, job.id, { ...existing, ...patch });
+  }
   upsertJob(workspaceRoot, { id: job.id, ...patch });
 }
 
@@ -961,7 +964,9 @@ async function handleCancel(argv) {
     try {
       delivered = terminateProcessTree(pid).delivered;
     } catch (error) {
-      writeJobFile(workspaceRoot, job.id, existing);
+      if (Object.keys(existing).length > 0) {
+        writeJobFile(workspaceRoot, job.id, existing);
+      }
       upsertJob(workspaceRoot, {
         id: job.id,
         status: job.status,
