@@ -53,16 +53,17 @@ function assistantText(message) {
 export function runPiTurn({ cwd, onProgress, env = process.env, ...request }) {
   return new Promise((resolve, reject) => {
     const child = spawn("pi", buildPiArgs(request), { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-    const state = { piSessionId: request.piSessionId ?? null, last: null, toolCalls: [], aborted: false, stderr: "", parseError: null };
+    const state = { piSessionId: request.piSessionId ?? null, last: null, toolCalls: [], toolArgs: new Map(), aborted: false, stderr: "", parseError: null };
     const splitter = createJsonlSplitter((r) => {
       if (r.type === "session") state.piSessionId = r.id;
       else if (r.type === "message_end" && r.message?.role === "assistant") state.last = r.message;
-      else if (r.type === "tool_execution_start") onProgress?.(`pi: ${r.toolName}`);
-      else if (r.type === "tool_execution_end") state.toolCalls.push({ name: r.toolName, args: r.args, isError: r.isError });
+      else if (r.type === "tool_execution_start") { state.toolArgs.set(r.toolCallId, r.args); onProgress?.(`pi: ${r.toolName}`); }
+      else if (r.type === "tool_execution_end") state.toolCalls.push({ name: r.toolName, args: state.toolArgs.get(r.toolCallId), isError: r.isError });
       else if (r.type === "agent_settled") state.aborted = Boolean(r.aborted);
     });
     const push = (fn) => { if (state.parseError) return; try { fn(); } catch (e) { state.parseError = e; child.kill(); } };
     child.stdout.on("data", (c) => push(() => splitter.push(c)));
+    child.stderr.setEncoding("utf8");
     child.stderr.on("data", (c) => { state.stderr += c; });
     child.on("error", reject);
     child.on("close", (exitCode) => {
@@ -72,18 +73,32 @@ export function runPiTurn({ cwd, onProgress, env = process.env, ...request }) {
       const failed = exitCode !== 0 || ["error", "length"].includes(stopReason);
       resolve({
         status: state.aborted || stopReason === "aborted" ? "aborted" : failed ? "failed" : "completed",
-        piSessionId: state.piSessionId, finalText: assistantText(state.last), stopReason,
+        piSessionId: state.piSessionId, finalText: assistantText(state.last), stopReason, errorMessage: state.last?.errorMessage ?? null,
         toolCalls: state.toolCalls, usage: state.last?.usage ?? null, stderr: state.stderr, exitCode, pid: child.pid
       });
     });
   });
 }
 
+const isPlainObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+function tryObject(str) {
+  try { const v = JSON.parse(str); return isPlainObject(v) ? v : undefined; } catch { return undefined; }
+}
+
 export function parseStructuredOutput(text) {
-  const fenced = [...String(text).matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)].map((m) => m[1]);
-  const candidates = fenced.length ? fenced : [String(text).slice(String(text).indexOf("{"), String(text).lastIndexOf("}") + 1)];
-  for (const c of candidates.reverse()) {
-    try { return { ok: true, value: JSON.parse(c), error: null }; } catch {}
+  text = String(text);
+  const fenced = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)].map((m) => m[1]).reverse();
+  for (const c of fenced) { const v = tryObject(c); if (v) return { ok: true, value: v, error: null }; }
+  // shortcut: O(n^2) brace-pair scan; picks the object ending last, then the outermost one
+  const starts = [...text.matchAll(/\{/g)].map((m) => m.index);
+  for (let e = text.lastIndexOf("}"); e !== -1; e = text.lastIndexOf("}", e - 1)) {
+    for (const start of starts) {
+      if (start >= e) break;
+      const v = tryObject(text.slice(start, e + 1));
+      if (v) return { ok: true, value: v, error: null };
+    }
+    if (e === 0) break;
   }
   return { ok: false, value: null, error: "No JSON object found in Pi output." };
 }

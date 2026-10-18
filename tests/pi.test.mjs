@@ -32,13 +32,14 @@ test("runPiTurn rejects on a malformed JSONL line instead of crashing", async ()
 test("runPiTurn returns final assistant text and session id", async () => {
   const script = [
     { type: "session", version: 3, id: "s9", cwd: "/x" },
+    { type: "tool_execution_start", toolCallId: "c1", toolName: "read", args: { path: "a.txt" } },
     { type: "tool_execution_end", toolCallId: "c1", toolName: "read", result: {}, isError: false },
     { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" } },
     { type: "agent_settled", aborted: false }
   ];
   const r = await withFakePi({ FAKE_PI_SCRIPT: JSON.stringify(script) }, (env) => runPiTurn({ cwd: process.cwd(), prompt: "go", tools: "write", env }));
   assert.equal(r.status, "completed"); assert.equal(r.piSessionId, "s9"); assert.equal(r.finalText, "done");
-  assert.deepEqual(r.toolCalls, [{ name: "read", args: undefined, isError: false }]);
+  assert.deepEqual(r.toolCalls, [{ name: "read", args: { path: "a.txt" }, isError: false }]);
 });
 
 test("runPiTurn marks error stopReason as failed even with exit 0", async () => {
@@ -48,10 +49,52 @@ test("runPiTurn marks error stopReason as failed even with exit 0", async () => 
     { type: "agent_settled", aborted: false }
   ];
   const r = await withFakePi({ FAKE_PI_SCRIPT: JSON.stringify(script) }, (env) => runPiTurn({ cwd: process.cwd(), prompt: "go", tools: "write", env }));
-  assert.equal(r.status, "failed"); assert.equal(r.stopReason, "error");
+  assert.equal(r.status, "failed"); assert.equal(r.stopReason, "error"); assert.equal(r.errorMessage, "quota");
 });
 
 test("parseStructuredOutput takes the last JSON object, fenced or bare", () => {
   assert.deepEqual(parseStructuredOutput('x\n```json\n{"verdict":"ok"}\n```').value, { verdict: "ok" });
   assert.equal(parseStructuredOutput("no json").ok, false);
+});
+
+test("parseStructuredOutput returns the last plain JSON object", () => {
+  assert.deepEqual(parseStructuredOutput('{note} text {"v":1}').value, { v: 1 });
+  assert.deepEqual(parseStructuredOutput('a {"x":{"y":2}} b').value, { x: { y: 2 } });
+  assert.equal(parseStructuredOutput("```json\n[1,2]\n```").ok, false);
+});
+
+test("runPiTurn surfaces onProgress errors rather than reporting a parse error", async () => {
+  const script = [{ type: "tool_execution_start", toolCallId: "c1", toolName: "read", args: {} }];
+  await assert.rejects(
+    withFakePi({ FAKE_PI_SCRIPT: JSON.stringify(script) }, (env) =>
+      runPiTurn({ cwd: process.cwd(), prompt: "go", tools: "write", env, onProgress() { throw new Error("cb boom"); } })),
+    /cb boom/
+  );
+});
+
+const stopMsg = (stopReason) => ({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "t" }], stopReason } });
+const turn = (extra, script) => withFakePi({ FAKE_PI_SCRIPT: JSON.stringify(script), ...extra }, (env) => runPiTurn({ cwd: process.cwd(), prompt: "go", tools: "write", env }));
+
+test("runPiTurn: agent_settled aborted -> aborted", async () => {
+  assert.equal((await turn({}, [stopMsg("stop"), { type: "agent_settled", aborted: true }])).status, "aborted");
+});
+
+test("runPiTurn: stopReason length -> failed", async () => {
+  assert.equal((await turn({}, [stopMsg("length"), { type: "agent_settled", aborted: false }])).status, "failed");
+});
+
+test("runPiTurn: nonzero exit with normal stop -> failed", async () => {
+  const r = await turn({ FAKE_PI_EXIT: "3" }, [stopMsg("stop")]);
+  assert.equal(r.status, "failed"); assert.equal(r.exitCode, 3);
+});
+
+test("runPiTurn parses a final record without trailing newline", async () => {
+  const raw = JSON.stringify({ type: "session", id: "nl" }) + "\n" + JSON.stringify(stopMsg("stop"));
+  const r = await withFakePi({ FAKE_PI_RAW: raw }, (env) => runPiTurn({ cwd: process.cwd(), prompt: "go", tools: "write", env }));
+  assert.equal(r.piSessionId, "nl"); assert.equal(r.finalText, "t");
+});
+
+test("buildPiArgs: appendSystemPrompt goes right before the prompt", () => {
+  assert.deepEqual(buildPiArgs({ prompt: "p", appendSystemPrompt: "x.md" }),
+    ["--mode", "json", "--append-system-prompt", "x.md", "p"]);
 });
