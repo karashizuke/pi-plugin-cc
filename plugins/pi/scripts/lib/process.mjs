@@ -1,4 +1,6 @@
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import process from "node:process";
 
 export function runCommand(command, args = [], options = {}) {
@@ -65,9 +67,11 @@ export function terminateProcessTree(pid, options = {}) {
   const killImpl = options.killImpl ?? process.kill.bind(process);
 
   if (platform === "win32") {
+    // taskkill.exe needs no shell; through Git Bash (SHELL) MSYS would rewrite "/PID" into a path.
     const result = runCommandImpl("taskkill", ["/PID", String(pid), "/T", "/F"], {
       cwd: options.cwd,
-      env: options.env
+      env: options.env,
+      shell: false
     });
 
     if (!result.error && result.status === 0) {
@@ -75,7 +79,8 @@ export function terminateProcessTree(pid, options = {}) {
     }
 
     const combinedOutput = `${result.stderr}\n${result.stdout}`.trim();
-    if (!result.error && looksLikeMissingProcessMessage(combinedOutput)) {
+    // Exit 128 is taskkill's "process not found"; the message text is localized.
+    if (!result.error && (result.status === 128 || looksLikeMissingProcessMessage(combinedOutput))) {
       return { attempted: true, delivered: false, method: "taskkill", result };
     }
 
@@ -116,6 +121,56 @@ export function terminateProcessTree(pid, options = {}) {
 
     return { attempted: true, delivered: false, method: "process-group" };
   }
+}
+
+function lookupEnv(env, name) {
+  const key = Object.keys(env).find((k) => k.toUpperCase() === name);
+  return key ? env[key] : undefined;
+}
+
+function findOnPath(command, env) {
+  const exts = (lookupEnv(env, "PATHEXT") || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean);
+  const candidates = path.extname(command) ? [""] : exts;
+  const dirs = path.isAbsolute(command) ? [""] : (lookupEnv(env, "PATH") || "").split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    for (const ext of candidates) {
+      const full = path.join(dir, command + ext);
+      try {
+        if (fs.statSync(full).isFile()) return full;
+      } catch {}
+    }
+  }
+  return null;
+}
+
+// Node cannot spawn a .cmd/.bat without a shell, and cmd.exe cannot carry a multi-line prompt argument. So on Windows a
+// batch shim that only forwards to a Node script (npm's cmd-shim layout, or Pi's own pi-launcher.js) is unwrapped and the
+// script is run with this Node, the way npm's read-cmd-shim reads the target. Elsewhere the command is spawned as-is.
+export function resolveSpawnCommand(command, args, options = {}) {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "win32") {
+    return { command, args };
+  }
+  const env = options.env ?? process.env;
+  const resolved = findOnPath(command, env);
+  if (!resolved) {
+    return { command, args };
+  }
+  if (!/\.(cmd|bat)$/i.test(resolved)) {
+    return { command: resolved, args };
+  }
+  const shim = fs.readFileSync(resolved, "utf8");
+  const target = shim.match(/"%(?:~dp0|dp0%)\\?([^"%]+?)"\s*%\*/)?.[1];
+  if (target) {
+    const targetPath = path.resolve(path.dirname(resolved), target);
+    if (/\.(c|m)?js$/i.test(targetPath)) {
+      return { command: process.execPath, args: [targetPath, ...args] };
+    }
+    if (/\.(exe|com)$/i.test(targetPath)) {
+      return { command: targetPath, args };
+    }
+  }
+  throw new Error(`Cannot launch ${resolved}: it is a batch file that does not just forward to a Node script or an .exe.`);
 }
 
 export function formatCommandFailure(result) {

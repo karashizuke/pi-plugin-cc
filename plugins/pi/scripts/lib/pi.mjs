@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { binaryAvailable, runCommand, terminateProcessTree } from "./process.mjs";
+import { binaryAvailable, resolveSpawnCommand, runCommand, terminateProcessTree } from "./process.mjs";
 
 const READ_ONLY_TOOLS = "read,grep,find,ls";
 const SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
@@ -71,8 +71,15 @@ function assistantText(message) {
 
 export function runPiTurn({ cwd, onProgress, onSpawn, onSignal, env = process.env, ...request }) {
   return new Promise((resolve, reject) => {
+    let launch;
+    try {
+      launch = resolveSpawnCommand("pi", buildPiArgs(request), { env });
+    } catch (error) {
+      reject(error);
+      return;
+    }
     // Own process group, so terminateProcessTree(pid) also kills Pi's tool subprocesses.
-    const child = spawn("pi", buildPiArgs(request), { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(launch.command, launch.args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     const releaseSignals = child.pid ? forwardTerminationSignals(child.pid, onSignal) : () => {};
     if (child.pid) onSpawn?.(child.pid);
     const state = { piSessionId: request.piSessionId ?? null, last: null, toolCalls: [], toolArgs: new Map(), aborted: false, stderr: "", parseError: null };
