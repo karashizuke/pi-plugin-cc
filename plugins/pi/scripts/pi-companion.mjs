@@ -7,7 +7,15 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
-import { getPiAuthStatus, getPiAvailability, parseStructuredOutput, runPiTurn } from "./lib/pi.mjs";
+import {
+  backendLabel,
+  DEFAULT_BACKEND,
+  getPiAuthStatus,
+  getPiAvailability,
+  normalizeBackend,
+  parseStructuredOutput,
+  runPiTurn
+} from "./lib/pi.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
 import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
@@ -63,10 +71,10 @@ function printUsage() {
   console.log(
     [
       "Usage:",
-      "  node scripts/pi-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--provider <provider>] [--model <model>] [--json]",
-      "  node scripts/pi-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
-      "  node scripts/pi-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [focus text]",
-      "  node scripts/pi-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model>] [--effort <off|minimal|low|medium|high|xhigh|max|none>] [prompt]",
+      "  node scripts/pi-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--backend <pi|omp>] [--provider <provider>] [--model <model>] [--max-time <duration>] [--max-cost <usd>] [--probe] [--json]",
+      "  node scripts/pi-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--backend <pi|omp>] [--model <model>] [--max-time <duration>] [--max-cost <usd>]",
+      "  node scripts/pi-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--backend <pi|omp>] [--model <model>] [--max-time <duration>] [--max-cost <usd>] [focus text]",
+      "  node scripts/pi-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--backend <pi|omp>] [--model <model>] [--effort <off|minimal|low|medium|high|xhigh|max|none>] [--max-time <duration>] [--max-cost <usd>] [prompt]",
       "  node scripts/pi-companion.mjs status [job-id] [--all] [--json]",
       "  node scripts/pi-companion.mjs result [job-id] [--json]",
       "  node scripts/pi-companion.mjs cancel [job-id] [--json]"
@@ -97,12 +105,67 @@ function normalizeRequestedModel(model) {
   return normalized;
 }
 
+// Each CLI keeps its own default provider/model: Pi's stay under the original keys, omp's under ompProvider/ompModel,
+// so configuring one never changes what the other runs.
+function modelConfigKeys(backend = DEFAULT_BACKEND) {
+  return backend === "omp" ? { provider: "ompProvider", model: "ompModel" } : { provider: "provider", model: "model" };
+}
+
+function storedModelSettings(config, backend) {
+  const keys = modelConfigKeys(backend);
+  return { provider: config[keys.provider] ?? null, model: config[keys.model] ?? null };
+}
+
 // An explicit `provider/id` model carries its own provider; otherwise use the stored default provider.
-function resolveModelSelection(requestedModel, workspaceRoot) {
-  const config = getConfig(workspaceRoot);
-  const model = requestedModel ?? config.model ?? null;
-  const provider = model?.includes("/") ? null : (config.provider ?? null);
+function resolveModelSelection(requestedModel, workspaceRoot, backend = DEFAULT_BACKEND) {
+  const stored = storedModelSettings(getConfig(workspaceRoot), backend);
+  const model = requestedModel ?? stored.model;
+  const provider = model?.includes("/") ? null : stored.provider;
   return { provider, model };
+}
+
+// --max-time takes what omp 19 accepts: positive seconds (600, 0.5) or one number with a lowercase s, m or h (30s, 10m,
+// 1.5h). omp rejects ms, uppercase units, compound durations (1h30m) and 0. "" or "none" clears a stored default.
+const CLEAR_VALUES = new Set(["", "none", "off"]);
+
+function normalizeMaxTime(value) {
+  if (value == null) return undefined;
+  const normalized = String(value).trim();
+  if (CLEAR_VALUES.has(normalized.toLowerCase())) return null;
+  if (!/^\d+(\.\d+)?[smh]?$/.test(normalized) || !(parseFloat(normalized) > 0)) {
+    throw new Error(`Unsupported --max-time "${value}". Use positive seconds or one number with s, m or h, such as 600, 30s, 10m or 1.5h.`);
+  }
+  return normalized;
+}
+
+function normalizeMaxCost(value) {
+  if (value == null) return undefined;
+  const normalized = String(value).trim().toLowerCase();
+  if (CLEAR_VALUES.has(normalized)) return null;
+  if (!/^\d+(\.\d+)?$/.test(normalized) || Number(normalized) <= 0) {
+    throw new Error(`Unsupported --max-cost "${value}". Use a positive USD amount such as 0.5.`);
+  }
+  return normalized;
+}
+
+// An explicit flag wins over the /pi:setup default. --max-time/--max-cost exist only in omp, so stored limits apply to
+// omp runs only and explicit ones are refused for Pi.
+function resolveBackendSelection(options, workspaceRoot) {
+  const config = getConfig(workspaceRoot);
+  const backend = normalizeBackend(options.backend) ?? normalizeBackend(config.backend) ?? DEFAULT_BACKEND;
+  const maxTime = normalizeMaxTime(options["max-time"]);
+  const maxCost = normalizeMaxCost(options["max-cost"]);
+  if (backend !== "omp") {
+    if (maxTime || maxCost) {
+      throw new Error("--max-time and --max-cost need the omp backend. Add --backend omp or run /pi:setup --backend omp.");
+    }
+    return { backend, maxTime: null, maxCost: null };
+  }
+  return {
+    backend,
+    maxTime: maxTime === undefined ? (config.maxTime ?? null) : maxTime,
+    maxCost: maxCost === undefined ? (config.maxCost ?? null) : maxCost
+  };
 }
 
 function normalizeReasoningEffort(effort) {
@@ -173,24 +236,59 @@ function firstMeaningfulLine(text, fallback) {
   return line ?? fallback;
 }
 
-async function buildSetupReport(cwd, actionsTaken = []) {
+// omp has no credential check, so --probe sends one short read-only prompt with the default model. It is bounded by
+// omp's own --max-time and, for either CLI, by a kill after PROBE_TIMEOUT_MS.
+const PROBE_MAX_TIME = "60";
+const PROBE_TIMEOUT_MS = 90_000;
+
+async function probeBackend(cwd, workspaceRoot, backend) {
+  const result = await runPiTurn({
+    cwd,
+    backend,
+    prompt: "Reply with the single word OK.",
+    ...resolveModelSelection(null, workspaceRoot, backend),
+    tools: "read-only",
+    maxTime: backend === "omp" ? PROBE_MAX_TIME : null,
+    timeoutMs: PROBE_TIMEOUT_MS
+  });
+  const detail = result.status === "completed"
+    ? `Test prompt answered (${result.finalText.trim().slice(0, 40) || "empty reply"}).`
+    : `Test prompt ${result.status}: ${result.errorMessage || result.stderr.trim() || `exit ${result.exitCode}`}`;
+  return { checked: true, ok: result.status === "completed", detail };
+}
+
+async function buildSetupReport(cwd, actionsTaken = [], { probe = false } = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const nodeStatus = binaryAvailable("node", ["--version"], { cwd });
   const npmStatus = binaryAvailable("npm", ["--version"], { cwd });
-  const piStatus = getPiAvailability(cwd);
   const config = getConfig(workspaceRoot);
-  const authStatus = piStatus.available
-    ? getPiAuthStatus(cwd, config.provider)
-    : { checked: false, ok: null, detail: "Skipped: pi is not available." };
+  const backend = normalizeBackend(config.backend) ?? DEFAULT_BACKEND;
+  const piStatus = getPiAvailability(cwd, backend);
+  const authStatus = !piStatus.available
+    ? { checked: false, ok: null, detail: `Skipped: ${backend} is not available.` }
+    : probe
+      ? await probeBackend(cwd, workspaceRoot, backend)
+      : getPiAuthStatus(cwd, config.provider, backend);
+  const models = storedModelSettings(config, backend);
 
   const nextSteps = [];
   if (!piStatus.available) {
-    nextSteps.push("Install the Pi coding agent CLI so `pi` is on PATH, then rerun `/pi:setup`.");
+    nextSteps.push(
+      backend === "omp"
+        ? "Install omp (oh my pi) so `omp` is on PATH, then rerun `/pi:setup`."
+        : "Install the Pi coding agent CLI so `pi` is on PATH, then rerun `/pi:setup`."
+    );
   }
   if (authStatus.checked && !authStatus.ok) {
-    nextSteps.push(`Run \`!pi\`, then \`/login ${config.provider}\` inside Pi.`);
+    nextSteps.push(
+      backend === "omp"
+        ? "Check the model and its credentials in omp (`omp models`, `omp login`), then rerun `/pi:setup --probe`."
+        : `Run \`!pi\`, then \`/login ${config.provider}\` inside Pi.`
+    );
   }
-  if (!config.provider || !config.model) {
+  if (backend === "omp" && !models.model) {
+    nextSteps.push("Optional: run `/pi:setup --model <provider/model>` to store the default omp model.");
+  } else if (backend !== "omp" && (!config.provider || !config.model)) {
     nextSteps.push("Optional: run `/pi:setup --provider <provider> --model <model>` to store default model settings.");
   }
   if (!config.stopReviewGate) {
@@ -201,10 +299,13 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     ready: nodeStatus.available && piStatus.available && (authStatus.checked ? authStatus.ok : true),
     node: nodeStatus,
     npm: npmStatus,
+    backend,
     pi: piStatus,
     auth: authStatus,
-    provider: config.provider ?? null,
-    model: config.model ?? null,
+    provider: models.provider,
+    model: models.model,
+    maxTime: config.maxTime ?? null,
+    maxCost: config.maxCost ?? null,
     sessionRuntime: SESSION_RUNTIME,
     reviewGateEnabled: Boolean(config.stopReviewGate),
     actionsTaken,
@@ -214,8 +315,8 @@ async function buildSetupReport(cwd, actionsTaken = []) {
 
 async function handleSetup(argv) {
   const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "provider", "model"],
-    booleanOptions: ["json", "enable-review-gate", "disable-review-gate"]
+    valueOptions: ["cwd", "provider", "model", "backend", "max-time", "max-cost"],
+    booleanOptions: ["json", "enable-review-gate", "disable-review-gate", "probe"]
   });
 
   if (options["enable-review-gate"] && options["disable-review-gate"]) {
@@ -233,15 +334,33 @@ async function handleSetup(argv) {
     setConfig(workspaceRoot, "stopReviewGate", false);
     actionsTaken.push(`Disabled the stop-time review gate for ${workspaceRoot}.`);
   }
+  const backend = normalizeBackend(options.backend);
+  if (backend) {
+    setConfig(workspaceRoot, "backend", backend);
+    actionsTaken.push(`Set the default backend to ${backend} for ${workspaceRoot}.`);
+  }
+  // --provider/--model belong to the backend this setup run selects (or the stored default).
+  const modelBackend = backend ?? normalizeBackend(getConfig(workspaceRoot).backend) ?? DEFAULT_BACKEND;
+  const keys = modelConfigKeys(modelBackend);
   for (const key of ["provider", "model"]) {
     const value = options[key]?.trim();
     if (value) {
-      setConfig(workspaceRoot, key, value);
-      actionsTaken.push(`Set the default ${key} to ${value} for ${workspaceRoot}.`);
+      setConfig(workspaceRoot, keys[key], value);
+      actionsTaken.push(`Set the default ${modelBackend} ${key} to ${value} for ${workspaceRoot}.`);
     }
   }
+  for (const [flag, key, normalize] of [["max-time", "maxTime", normalizeMaxTime], ["max-cost", "maxCost", normalizeMaxCost]]) {
+    const value = normalize(options[flag]);
+    if (value === undefined) continue;
+    setConfig(workspaceRoot, key, value);
+    actionsTaken.push(
+      value === null
+        ? `Cleared the default --${flag} for ${workspaceRoot}.`
+        : `Set the default --${flag} to ${value} for ${workspaceRoot} (applies to omp runs only).`
+    );
+  }
 
-  const finalReport = await buildSetupReport(cwd, actionsTaken);
+  const finalReport = await buildSetupReport(cwd, actionsTaken, { probe: Boolean(options.probe) });
   outputResult(options.json ? finalReport : renderSetupReport(finalReport), options.json);
 }
 
@@ -255,10 +374,14 @@ function buildReviewPrompt(templateName, context, focusText) {
   });
 }
 
-function ensurePiAvailable(cwd) {
-  const availability = getPiAvailability(cwd);
+function ensurePiAvailable(cwd, backend = DEFAULT_BACKEND) {
+  const availability = getPiAvailability(cwd, backend);
   if (!availability.available) {
-    throw new Error("Pi CLI is not installed or not on PATH. Install the Pi coding agent CLI, then rerun `/pi:setup`.");
+    throw new Error(
+      backend === "omp"
+        ? "omp is not installed or not on PATH. Install omp (oh my pi), then rerun `/pi:setup`."
+        : "Pi CLI is not installed or not on PATH. Install the Pi coding agent CLI, then rerun `/pi:setup`."
+    );
   }
 }
 
@@ -285,14 +408,22 @@ async function runPiTurnWithProgress({ jobWorkspaceRoot, jobId, ...request }) {
     request.onSpawn = (pid) => recordJobPid(jobWorkspaceRoot, jobId, pid);
     request.onSignal = (signal) => markJobTerminated(jobWorkspaceRoot, jobId, `Terminated by ${signal}.`);
   }
-  emitProgress(request.onProgress, `Starting Pi session ${request.piSessionId}.`, "starting", {
-    piSessionId: request.piSessionId
-  });
+  const label = backendLabel(request.backend);
+  if (request.backend === "omp" && !request.resume) {
+    // omp picks the session id itself; record it once the "session" event reports it.
+    emitProgress(request.onProgress, "Starting omp session.", "starting");
+    request.onSession = (piSessionId) =>
+      emitProgress(request.onProgress, `omp session ${piSessionId}.`, "starting", { piSessionId });
+  } else {
+    emitProgress(request.onProgress, `Starting ${label} session ${request.piSessionId}.`, "starting", {
+      piSessionId: request.piSessionId
+    });
+  }
   const result = await runPiTurn(request);
   if (result.status === "completed") {
     emitProgress(request.onProgress, "Turn completed.", "finalizing");
   } else {
-    emitProgress(request.onProgress, `Pi error: ${result.errorMessage || result.stderr.trim() || result.status}`, "failed");
+    emitProgress(request.onProgress, `${label} error: ${result.errorMessage || result.stderr.trim() || result.status}`, "failed");
   }
   return result;
 }
@@ -329,12 +460,14 @@ function filterJobsForCurrentClaudeSession(jobs) {
   return jobs.filter((job) => job.sessionId === sessionId);
 }
 
-function findLatestResumableTaskJob(jobs) {
+// A session can only be continued by the CLI that created it.
+function findLatestResumableTaskJob(jobs, backend = DEFAULT_BACKEND) {
   return (
     jobs.find(
       (job) =>
         job.jobClass === "task" &&
         job.piSessionId &&
+        (job.backend ?? DEFAULT_BACKEND) === backend &&
         job.status !== "queued" &&
         job.status !== "running"
     ) ?? null
@@ -368,11 +501,12 @@ async function resolveLatestTrackedTaskSession(cwd, options = {}) {
     throw new Error(`Task ${activeTask.id} is still running. Use /pi:status before continuing it.`);
   }
 
-  return findLatestResumableTaskJob(visibleJobs)?.piSessionId ?? null;
+  return findLatestResumableTaskJob(visibleJobs, options.backend)?.piSessionId ?? null;
 }
 
 async function executeReviewRun(request) {
-  ensurePiAvailable(request.cwd);
+  const backend = request.backend ?? DEFAULT_BACKEND;
+  ensurePiAvailable(request.cwd, backend);
   ensureGitRepository(request.cwd);
 
   const target = resolveReviewTarget(request.cwd, {
@@ -386,8 +520,11 @@ async function executeReviewRun(request) {
   const result = await runPiTurnWithProgress({
     cwd: context.repoRoot,
     prompt,
-    ...resolveModelSelection(request.model, context.repoRoot),
+    ...resolveModelSelection(request.model, context.repoRoot, backend),
     tools: "read-only",
+    backend,
+    maxTime: request.maxTime,
+    maxCost: request.maxCost,
     piSessionId: request.jobId,
     jobWorkspaceRoot: resolveWorkspaceRoot(request.cwd),
     jobId: request.jobId,
@@ -432,7 +569,7 @@ async function executeReviewRun(request) {
       targetLabel: context.target.label
     }),
     summary: parsed.parsed?.summary ?? parsed.parseError ?? firstMeaningfulLine(result.finalText, `${reviewName} finished.`),
-    jobTitle: `Pi ${reviewName}`,
+    jobTitle: `${backendLabel(backend)} ${reviewName}`,
     jobClass: "review",
     targetLabel: context.target.label
   };
@@ -440,20 +577,23 @@ async function executeReviewRun(request) {
 
 async function executeTaskRun(request) {
   const workspaceRoot = resolveWorkspaceRoot(request.cwd);
-  ensurePiAvailable(request.cwd);
+  const backend = request.backend ?? DEFAULT_BACKEND;
+  ensurePiAvailable(request.cwd, backend);
 
   const taskMetadata = buildTaskRunMetadata({
     prompt: request.prompt,
-    resumeLast: request.resumeLast
+    resumeLast: request.resumeLast,
+    backend
   });
 
   let resumeId = null;
   if (request.resumeLast) {
     resumeId = await resolveLatestTrackedTaskSession(workspaceRoot, {
-      excludeJobId: request.jobId
+      excludeJobId: request.jobId,
+      backend
     });
     if (!resumeId) {
-      throw new Error("No previous Pi task session was found for this repository.");
+      throw new Error(`No previous ${backendLabel(backend)} task session was found for this repository.`);
     }
   }
 
@@ -464,10 +604,14 @@ async function executeTaskRun(request) {
   const result = await runPiTurnWithProgress({
     cwd: workspaceRoot,
     prompt: request.prompt || DEFAULT_CONTINUE_PROMPT,
-    ...resolveModelSelection(request.model, workspaceRoot),
+    ...resolveModelSelection(request.model, workspaceRoot, backend),
     thinking: request.effort,
     tools: request.write ? "write" : "read-only",
+    backend,
+    maxTime: request.maxTime,
+    maxCost: request.maxCost,
     piSessionId: resumeId ?? request.jobId,
+    resume: Boolean(resumeId),
     jobWorkspaceRoot: workspaceRoot,
     jobId: request.jobId,
     onProgress: request.onProgress
@@ -507,23 +651,24 @@ async function executeTaskRun(request) {
   };
 }
 
-function buildReviewJobMetadata(reviewName, target) {
+function buildReviewJobMetadata(reviewName, target, backend = DEFAULT_BACKEND) {
   return {
     kind: reviewName === "Adversarial Review" ? "adversarial-review" : "review",
-    title: `Pi ${reviewName}`,
+    title: `${backendLabel(backend)} ${reviewName}`,
     summary: `${reviewName} ${target.label}`
   };
 }
 
-function buildTaskRunMetadata({ prompt, resumeLast = false }) {
+function buildTaskRunMetadata({ prompt, resumeLast = false, backend = DEFAULT_BACKEND }) {
+  const label = backendLabel(backend);
   if (!resumeLast && String(prompt ?? "").includes(STOP_REVIEW_TASK_MARKER)) {
     return {
-      title: "Pi Stop Gate Review",
+      title: `${label} Stop Gate Review`,
       summary: "Stop-gate review of previous Claude turn"
     };
   }
 
-  const title = resumeLast ? "Pi Resume" : "Pi Task";
+  const title = resumeLast ? `${label} Resume` : `${label} Task`;
   const fallbackSummary = resumeLast ? DEFAULT_CONTINUE_PROMPT : "Task";
   return {
     title,
@@ -542,7 +687,7 @@ function getJobKindLabel(kind, jobClass) {
   return jobClass === "review" ? "review" : "rescue";
 }
 
-function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summary, write = false }) {
+function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summary, write = false, backend = DEFAULT_BACKEND }) {
   return createJobRecord({
     id: generateJobId(prefix),
     kind,
@@ -551,7 +696,8 @@ function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summ
     workspaceRoot,
     jobClass,
     summary,
-    write
+    write,
+    backend
   });
 }
 
@@ -567,7 +713,7 @@ function createTrackedProgress(job, options = {}) {
   };
 }
 
-function buildTaskJob(workspaceRoot, taskMetadata, write) {
+function buildTaskJob(workspaceRoot, taskMetadata, write, backend) {
   return createCompanionJob({
     prefix: "task",
     kind: "task",
@@ -575,11 +721,12 @@ function buildTaskJob(workspaceRoot, taskMetadata, write) {
     workspaceRoot,
     jobClass: "task",
     summary: taskMetadata.summary,
-    write
+    write,
+    backend
   });
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId, backend, maxTime, maxCost }) {
   return {
     cwd,
     model,
@@ -587,7 +734,10 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId
     prompt,
     write,
     resumeLast,
-    jobId
+    jobId,
+    backend,
+    maxTime,
+    maxCost
   };
 }
 
@@ -662,7 +812,7 @@ function enqueueBackgroundTask(cwd, job, request) {
 
 async function handleReviewCommand(argv, config) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["base", "scope", "model", "cwd"],
+    valueOptions: ["base", "scope", "model", "cwd", "backend", "max-time", "max-cost"],
     booleanOptions: ["json", "background", "wait"],
     aliasMap: {
       m: "model"
@@ -671,6 +821,7 @@ async function handleReviewCommand(argv, config) {
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
+  const runtime = resolveBackendSelection(options, workspaceRoot);
   const focusText = positionals.join(" ").trim();
   const target = resolveReviewTarget(cwd, {
     base: options.base,
@@ -678,14 +829,15 @@ async function handleReviewCommand(argv, config) {
   });
 
   config.validateRequest?.(target, focusText);
-  const metadata = buildReviewJobMetadata(config.reviewName, target);
+  const metadata = buildReviewJobMetadata(config.reviewName, target, runtime.backend);
   const job = createCompanionJob({
     prefix: "review",
     kind: metadata.kind,
     title: metadata.title,
     workspaceRoot,
     jobClass: "review",
-    summary: metadata.summary
+    summary: metadata.summary,
+    backend: runtime.backend
   });
   await runForegroundCommand(
     job,
@@ -695,6 +847,7 @@ async function handleReviewCommand(argv, config) {
         base: options.base,
         scope: options.scope,
         model: options.model,
+        ...runtime,
         focusText,
         reviewName: config.reviewName,
         jobId: job.id,
@@ -713,7 +866,7 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "cwd", "prompt-file"],
+    valueOptions: ["model", "effort", "cwd", "prompt-file", "backend", "max-time", "max-cost"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"],
     aliasMap: {
       m: "model"
@@ -724,6 +877,7 @@ async function handleTask(argv) {
   const workspaceRoot = resolveCommandWorkspace(options);
   const model = normalizeRequestedModel(options.model);
   const effort = normalizeReasoningEffort(options.effort);
+  const runtime = resolveBackendSelection(options, workspaceRoot);
   const prompt = readTaskPrompt(cwd, options, positionals);
 
   const resumeLast = Boolean(options["resume-last"] || options.resume);
@@ -734,14 +888,15 @@ async function handleTask(argv) {
   const write = Boolean(options.write);
   const taskMetadata = buildTaskRunMetadata({
     prompt,
-    resumeLast
+    resumeLast,
+    backend: runtime.backend
   });
 
   if (options.background) {
-    ensurePiAvailable(cwd);
+    ensurePiAvailable(cwd, runtime.backend);
     requireTaskRequest(prompt, resumeLast);
 
-    const job = buildTaskJob(workspaceRoot, taskMetadata, write);
+    const job = buildTaskJob(workspaceRoot, taskMetadata, write, runtime.backend);
     const request = buildTaskRequest({
       cwd,
       model,
@@ -749,14 +904,15 @@ async function handleTask(argv) {
       prompt,
       write,
       resumeLast,
-      jobId: job.id
+      jobId: job.id,
+      ...runtime
     });
     const { payload } = enqueueBackgroundTask(cwd, job, request);
     outputCommandResult(payload, renderQueuedTaskLaunch(payload), options.json);
     return;
   }
 
-  const job = buildTaskJob(workspaceRoot, taskMetadata, write);
+  const job = buildTaskJob(workspaceRoot, taskMetadata, write, runtime.backend);
   await runForegroundCommand(
     job,
     (progress) =>
@@ -768,6 +924,7 @@ async function handleTask(argv) {
         write,
         resumeLast,
         jobId: job.id,
+        ...runtime,
         onProgress: progress
       }),
     { json: options.json }
@@ -870,15 +1027,15 @@ function handleResult(argv) {
 
 function handleTaskResumeCandidate(argv) {
   const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd"],
+    valueOptions: ["cwd", "backend"],
     booleanOptions: ["json"]
   });
 
-  const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const sessionId = getCurrentClaudeSessionId();
+  const { backend } = resolveBackendSelection({ backend: options.backend }, workspaceRoot);
   const jobs = filterJobsForCurrentClaudeSession(sortJobsNewestFirst(listJobs(workspaceRoot)));
-  const candidate = findLatestResumableTaskJob(jobs);
+  const candidate = findLatestResumableTaskJob(jobs, backend);
 
   const payload = {
     available: Boolean(candidate),
@@ -892,6 +1049,7 @@ function handleTaskResumeCandidate(argv) {
             title: candidate.title ?? null,
             summary: candidate.summary ?? null,
             piSessionId: candidate.piSessionId,
+            backend,
             completedAt: candidate.completedAt ?? null,
             updatedAt: candidate.updatedAt ?? null
           }

@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { getPiAvailability } from "./lib/pi.mjs";
+import { DEFAULT_BACKEND, getPiAvailability, normalizeBackend } from "./lib/pi.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import { getConfig, listJobs } from "./lib/state.mjs";
 import { sortJobsNewestFirst } from "./lib/job-control.mjs";
@@ -56,14 +56,20 @@ function buildStopReviewPrompt(input = {}) {
   });
 }
 
-function buildSetupNote(cwd) {
-  const availability = getPiAvailability(cwd);
+function buildSetupNote(cwd, config) {
+  let backend;
+  try {
+    backend = normalizeBackend(config.backend) ?? DEFAULT_BACKEND;
+  } catch (error) {
+    return `The review gate cannot run: ${error.message} Run /pi:setup.`;
+  }
+  const availability = getPiAvailability(cwd, backend);
   if (availability.available) {
     return null;
   }
 
   const detail = availability.detail ? ` ${availability.detail}.` : "";
-  return `Pi is not set up for the review gate.${detail} Run /pi:setup.`;
+  return `${backend === "omp" ? "omp" : "Pi"} is not set up for the review gate.${detail} Run /pi:setup.`;
 }
 
 function parseStopReviewOutput(rawOutput) {
@@ -156,7 +162,7 @@ function main() {
     return;
   }
 
-  const setupNote = buildSetupNote(cwd);
+  const setupNote = buildSetupNote(cwd, config);
   if (setupNote) {
     logNote(setupNote);
     logNote(runningTaskNote);

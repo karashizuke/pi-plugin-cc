@@ -121,7 +121,7 @@ function inferLegacyJobPhase(job, progressPreview = []) {
 
   for (let index = progressPreview.length - 1; index >= 0; index -= 1) {
     const line = progressPreview[index].toLowerCase();
-    if (line.startsWith("starting pi") || line.startsWith("thread ready") || line.startsWith("turn started")) {
+    if (line.startsWith("starting pi") || line.startsWith("starting omp") || line.startsWith("omp session") || line.startsWith("thread ready") || line.startsWith("turn started")) {
       return "starting";
     }
     if (line.startsWith("reviewer started") || line.includes("review mode")) {
@@ -149,7 +149,7 @@ function inferLegacyJobPhase(job, progressPreview = []) {
     if (line.startsWith("turn completed")) {
       return "finalizing";
     }
-    if (line.startsWith("pi error:") || line.startsWith("failed:")) {
+    if (line.startsWith("pi error:") || line.startsWith("omp error:") || line.startsWith("failed:")) {
       return "failed";
     }
   }
