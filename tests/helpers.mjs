@@ -52,3 +52,4 @@ export async function withFakeCli(command, extraEnv, fn) {
 }
 
 export const withFakePi = (extraEnv, fn) => withFakeCli("pi", extraEnv, fn);
+export const withFakeOmp = (extraEnv, fn) => withFakeCli("omp", extraEnv, fn);

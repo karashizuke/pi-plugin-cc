@@ -1,6 +1,6 @@
 ---
 description: Delegate investigation, an explicit fix request, or follow-up rescue work to the Pi rescue subagent
-argument-hint: "[--background|--wait] [--resume|--fresh] [--model <model>] [--effort <off|minimal|low|medium|high|xhigh|max>] [what Pi should investigate, solve, or continue]"
+argument-hint: "[--background|--wait] [--resume|--fresh] [--backend pi|omp] [--model <model>] [--effort <off|minimal|low|medium|high|xhigh|max>] [--max-time <duration>] [--max-cost <usd>] [what Pi should investigate, solve, or continue]"
 allowed-tools: Bash(node:*), AskUserQuestion, Agent
 ---
 
@@ -17,7 +17,7 @@ Execution mode:
 - If the request includes `--wait`, run the `pi:pi-rescue` subagent in the foreground.
 - If neither flag is present, default to foreground.
 - `--background` and `--wait` are execution flags for Claude Code. Do not forward them to `task`, and do not treat them as part of the natural-language task text.
-- `--model` and `--effort` are runtime-selection flags. Preserve them for the forwarded `task` call, but do not treat them as part of the natural-language task text.
+- `--model`, `--effort`, `--backend`, `--max-time` and `--max-cost` are runtime-selection flags. Preserve them for the forwarded `task` call, but do not treat them as part of the natural-language task text.
 - If the request includes `--resume`, do not ask whether to continue. The user already chose.
 - If the request includes `--fresh`, do not ask whether to continue. The user already chose.
 - Otherwise, before starting Pi, check for a resumable rescue session from this Claude session by running:
@@ -25,6 +25,8 @@ Execution mode:
 ```bash
 node "${CLAUDE_PLUGIN_ROOT}/scripts/pi-companion.mjs" task-resume-candidate --json
 ```
+
+- If the request includes `--backend <name>`, add the same `--backend <name>` to that helper call: a session can only be continued by the CLI that started it.
 
 - If that helper reports `available: true`, use `AskUserQuestion` exactly once to ask whether to continue the current Pi session or start a new one.
 - The two choices must be:

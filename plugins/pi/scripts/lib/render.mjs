@@ -1,3 +1,5 @@
+import { backendLabel, formatResumeCommand } from "./pi.mjs";
+
 function severityRank(severity) {
   switch (severity) {
     case "critical":
@@ -100,10 +102,7 @@ function escapeMarkdownCell(value) {
 }
 
 function formatPiResumeCommand(job) {
-  if (!job?.piSessionId) {
-    return null;
-  }
-  return `pi --session-id ${job.piSessionId}`;
+  return formatResumeCommand(job?.backend, job?.piSessionId);
 }
 
 function appendActiveJobsTable(lines, jobs) {
@@ -140,7 +139,7 @@ function pushJobDetails(lines, job, options = {}) {
   }
   const resumeCommand = formatPiResumeCommand(job);
   if (resumeCommand) {
-    lines.push(`  Resume in Pi: ${resumeCommand}`);
+    lines.push(`  Resume in ${backendLabel(job.backend)}: ${resumeCommand}`);
   }
   if (job.logFile && options.showLog) {
     lines.push(`  Log: ${job.logFile}`);
@@ -183,8 +182,10 @@ export function renderSetupReport(report) {
     "Checks:",
     `- node: ${report.node.detail}`,
     `- npm: ${report.npm.detail}`,
-    `- pi: ${report.pi.detail}`,
+    `- backend: ${report.backend ?? "pi"}`,
+    `- ${report.backend ?? "pi"}: ${report.pi.detail}`,
     `- auth: ${report.auth.detail}`,
+    ...(report.backend === "omp" ? [`- limits: --max-time ${report.maxTime ?? "none"}, --max-cost ${report.maxCost ?? "none"}`] : []),
     `- session runtime: ${report.sessionRuntime.label}`,
     `- review gate: ${report.reviewGateEnabled ? "enabled" : "disabled"}`,
     ""
@@ -389,13 +390,15 @@ export function renderJobStatusReport(job) {
 
 export function renderStoredJobResult(job, storedJob) {
   const piSessionId = storedJob?.piSessionId ?? job.piSessionId ?? null;
-  const resumeCommand = piSessionId ? `pi --session-id ${piSessionId}` : null;
+  const backend = storedJob?.backend ?? job.backend;
+  const resumeCommand = formatResumeCommand(backend, piSessionId);
+  const resumeLabel = `Resume in ${backendLabel(backend)}`;
   if (isStructuredReviewStoredResult(storedJob) && storedJob?.rendered) {
     const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
     if (!piSessionId) {
       return output;
     }
-    return `${output}\nSession ID: ${piSessionId}\nResume in Pi: ${resumeCommand}\n`;
+    return `${output}\nSession ID: ${piSessionId}\n${resumeLabel}: ${resumeCommand}\n`;
   }
 
   const rawOutput =
@@ -407,7 +410,7 @@ export function renderStoredJobResult(job, storedJob) {
     if (!piSessionId) {
       return output;
     }
-    return `${output}\nSession ID: ${piSessionId}\nResume in Pi: ${resumeCommand}\n`;
+    return `${output}\nSession ID: ${piSessionId}\n${resumeLabel}: ${resumeCommand}\n`;
   }
 
   if (storedJob?.rendered) {
@@ -415,7 +418,7 @@ export function renderStoredJobResult(job, storedJob) {
     if (!piSessionId) {
       return output;
     }
-    return `${output}\nSession ID: ${piSessionId}\nResume in Pi: ${resumeCommand}\n`;
+    return `${output}\nSession ID: ${piSessionId}\n${resumeLabel}: ${resumeCommand}\n`;
   }
 
   const lines = [
@@ -427,7 +430,7 @@ export function renderStoredJobResult(job, storedJob) {
 
   if (piSessionId) {
     lines.push(`Session ID: ${piSessionId}`);
-    lines.push(`Resume in Pi: ${resumeCommand}`);
+    lines.push(`${resumeLabel}: ${resumeCommand}`);
   }
 
   if (job.summary) {

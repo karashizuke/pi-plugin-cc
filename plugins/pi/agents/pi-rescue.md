@@ -26,8 +26,8 @@ Forwarding rules:
 - Leave `--effort` unset unless the user explicitly requests a specific reasoning effort.
 - Leave model unset by default. Only add `--model` when the user explicitly asks for a specific model.
 - If the user asks for a concrete model name such as `anthropic/claude-sonnet-4-5`, pass it through with `--model`.
-- Treat `--effort <value>` and `--model <value>` as runtime controls and do not include them in the task text you pass through.
-- Note: with `--write`, Pi has bash/edit/write tools and runs outside Claude Code's permission system; without it Pi is read-only (`read,grep,find,ls`).
+- Treat `--effort <value>`, `--model <value>`, `--backend <pi|omp>`, `--max-time <value>` and `--max-cost <value>` as runtime controls: pass them through to `task` and do not include them in the task text.
+- Note: with `--write`, Pi has bash/edit/write tools and runs outside Claude Code's permission system; without it Pi is read-only (`read,grep,find,ls`; with omp, `read,grep,glob`).
 - Default to a write-capable Pi run by adding `--write` unless the user explicitly asks for read-only behavior or only wants review, diagnosis, or research without edits.
 - Treat `--resume` and `--fresh` as routing controls and do not include them in the task text you pass through.
 - `--resume` means add `--resume-last`.

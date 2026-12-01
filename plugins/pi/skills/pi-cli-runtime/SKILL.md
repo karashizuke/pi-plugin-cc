@@ -18,7 +18,7 @@ Execution rules:
 - Use `task` for every rescue request, including diagnosis, planning, research, and explicit fix requests.
 - Leave `--effort` unset unless the user explicitly requests a specific effort.
 - Leave model unset by default. Add `--model` only when the user explicitly asks for one.
-- Note: with `--write`, Pi has bash/edit/write tools and runs outside Claude Code's permission system; without it Pi is read-only (`read,grep,find,ls`).
+- Note: with `--write`, Pi has bash/edit/write tools and runs outside Claude Code's permission system; without it Pi is read-only (`read,grep,find,ls`; with omp, `read,grep,glob`).
 - Default to a write-capable Pi run by adding `--write` unless the user explicitly asks for read-only behavior or only wants review, diagnosis, or research without edits.
 
 Command selection:
@@ -26,6 +26,7 @@ Command selection:
 - If the forwarded request includes `--background` or `--wait`, treat that as Claude-side execution control only. Strip it before calling `task`, and do not treat it as part of the natural-language task text.
 - If the forwarded request includes `--model`, pass it through to `task`.
 - If the forwarded request includes `--effort`, pass it through to `task`.
+- If the forwarded request includes `--backend`, `--max-time` or `--max-cost`, pass them through to `task`. `--backend omp` runs omp (oh my pi) instead of Pi; `--max-time` and `--max-cost` work only with omp.
 - If the forwarded request includes `--resume`, strip that token from the task text and add `--resume-last`.
 - If the forwarded request includes `--fresh`, strip that token from the task text and do not add `--resume-last`.
 - `--resume`: always use `task --resume-last`, even if the request text is ambiguous.
