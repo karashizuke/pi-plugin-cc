@@ -252,7 +252,7 @@ test("task-worker refuses a stored job from another workspace", async () => {
   });
 });
 
-test("SIGTERM to a foreground companion also kills Pi", async () => {
+test("SIGTERM to a foreground companion also kills Pi", { skip: process.platform === "win32" && "Windows has no catchable SIGTERM" }, async () => {
   const { repo, base } = setup();
   const pidFile = path.join(makeTempDir(), "pid");
   await withFakePi({ ...base, FAKE_PI_SCRIPT: "[]", FAKE_PI_SLEEP: "30000", FAKE_PI_PID_FILE: pidFile }, async (env) => {
@@ -313,6 +313,7 @@ test("progress after cancel does not overwrite the cancelled phase", () => {
   });
 });
 
+// Windows runs of the full suite can take well over 10s to start the background worker and fake pi.
 test("SessionEnd cleanup is not undone when the killed run finishes", async () => {
   const { repo, base } = setup();
   const pidFile = path.join(makeTempDir(), "pid");
@@ -320,13 +321,13 @@ test("SessionEnd cleanup is not undone when the killed run finishes", async () =
   await withFakePi({ ...base, FAKE_PI_SCRIPT: "[]", FAKE_PI_SLEEP: "30000", FAKE_PI_PID_FILE: pidFile }, async (env) => {
     const launched = companion(["task", "--background", "x", "--json"], { cwd: repo, env });
     assert.equal(launched.status, 0, launched.stderr);
-    const pid = Number(await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8")));
+    const pid = Number(await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8"), { timeoutMs: 30000 }));
     // Wait until the job points at Pi, so the hook kills Pi rather than racing the worker's own state writes.
-    await waitFor(() => listJobsEnv(base.CLAUDE_PLUGIN_DATA, repo).some((j) => j[2] === pid));
+    await waitFor(() => listJobsEnv(base.CLAUDE_PLUGIN_DATA, repo).some((j) => j[2] === pid), { timeoutMs: 30000 });
     const ended = run(process.execPath, [hook, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", session_id: "claude-1", cwd: repo }) });
     assert.equal(ended.status, 0, ended.stderr);
     const isAlive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
-    await waitFor(() => !isAlive());
+    await waitFor(() => !isAlive(), { timeoutMs: 30000 });
     await new Promise((resolve) => setTimeout(resolve, 1500));
     const previous = process.env.CLAUDE_PLUGIN_DATA;
     process.env.CLAUDE_PLUGIN_DATA = base.CLAUDE_PLUGIN_DATA;

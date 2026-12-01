@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 export function makeTempDir(prefix = "pi-plugin-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -32,10 +32,23 @@ export function initGitRepo(cwd) {
   run("git", ["config", "tag.gpgsign", "false"], { cwd });
 }
 
-export async function withFakePi(extraEnv, fn) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fake-pi-"));
+// Puts a fake `command` (tests/fake-pi.mjs) first on PATH: a sh script on POSIX, an npm-style .cmd shim on Windows.
+export async function withFakeCli(command, extraEnv, fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `fake-${command}-`));
   const script = fileURLToPath(new URL("./fake-pi.mjs", import.meta.url));
-  fs.writeFileSync(path.join(dir, "pi"), `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
-  try { return await fn({ ...process.env, ...extraEnv, PATH: `${dir}${path.delimiter}${process.env.PATH}` }); }
+  if (process.platform === "win32") {
+    fs.writeFileSync(path.join(dir, `${command}-cli.mjs`), `import ${JSON.stringify(pathToFileURL(script).href)};\n`);
+    fs.writeFileSync(path.join(dir, `${command}.cmd`), `@ECHO off\r\nnode "%~dp0${command}-cli.mjs" %*\r\n`);
+  } else {
+    fs.writeFileSync(path.join(dir, command), `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
+  }
+  const env = { ...process.env, ...extraEnv };
+  const pathKey = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+  const basePath = env[pathKey];
+  for (const k of Object.keys(env)) if (k.toUpperCase() === "PATH") delete env[k];
+  env[pathKey] = `${dir}${path.delimiter}${basePath}`;
+  try { return await fn(env); }
   finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
+
+export const withFakePi = (extraEnv, fn) => withFakeCli("pi", extraEnv, fn);
